@@ -1,0 +1,10 @@
+.DS_Store
+.agents/
+.serena/
+.codegraph/
+node_modules/
+coverage/
+dist/
+*.log
+.env
+.env.*

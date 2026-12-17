@@ -1,0 +1,80 @@
+# Umami Analytics Skill
+
+Read-only AI agent skill and zero-dependency `umami` CLI for self-hosted [Umami](https://github.com/umami-software/umami) v3 analytics instances.
+This CLI targets self-hosted Umami v3 (`/api/*`) and does not support Umami Cloud (`https://api.umami.is/v1`).
+
+The installable skill folder (`skills/umami`) ships only `SKILL.md`, `references/api.md`, and a single minified bundle (`bin/umami.mjs`, ~66 KB).
+It has zero npm dependencies, requires no binary download or macOS notarization, and runs on Node.js 20+ or Bun across macOS, Linux, and Windows.
+
+## Install
+
+### Install with the skills CLI
+
+Install the agent skill directly from GitHub:
+
+```bash
+npx --yes skills add zaherg/umami-skill
+```
+
+No extra installation step is needed.
+The bundled `bin/umami.mjs` file is ready to run immediately with `node bin/umami.mjs` or `bun bin/umami.mjs` (and directly as `./bin/umami.mjs` on macOS and Linux).
+
+### Build from source (for development)
+
+Clone the repository and rebuild `skills/umami/bin/umami.mjs` with Bun (`1.4.5` or newer):
+
+```bash
+git clone https://github.com/zaherg/umami-skill.git && cd umami-skill
+bun run build
+bun run test
+```
+
+- `bun run build` compiles `src/cli.ts` into the minified zero-dependency bundle at `skills/umami/bin/umami.mjs`.
+- `bun run test` rebuilds the bundle and runs the unit and CLI integration test suite.
+
+## Configuration
+
+The CLI resolves credentials in this order (highest precedence first):
+
+1. Environment variables:
+   - `UMAMI_URL`: Base URL of the self-hosted Umami instance (for example `https://analytics.example.com`).
+   - `UMAMI_KEY`: Umami API key (created in Umami under Settings -> API keys).
+   - `UMAMI_TIMEZONE`: Optional default IANA timezone (defaults to the local system timezone).
+2. JSON config file at `$HOME/.config/umami/config.json` (mode `0600`).
+
+Interactive setup in a terminal:
+
+```bash
+node skills/umami/bin/umami.mjs config init
+```
+
+Non-interactive setup (passing the API key via stdin to avoid process-list exposure):
+
+```bash
+printf '%s' '<API_KEY>' | node skills/umami/bin/umami.mjs config set --url 'https://analytics.example.com' --key-stdin
+```
+
+Inspect configuration without printing secrets:
+
+```bash
+node skills/umami/bin/umami.mjs config status
+node skills/umami/bin/umami.mjs config test
+```
+
+## CLI Usage
+
+Output is compact single-line JSON by default; pass `--pretty` for indented JSON.
+Run `node skills/umami/bin/umami.mjs --help` or `node skills/umami/bin/umami.mjs <command> --help` for full flags, filters, date range formats, and JSON output schemas.
+
+```bash
+node skills/umami/bin/umami.mjs heartbeat
+node skills/umami/bin/umami.mjs websites
+node skills/umami/bin/umami.mjs summary --period 7d
+node skills/umami/bin/umami.mjs summary --active-only
+node skills/umami/bin/umami.mjs stats --site example.com --period 30d --compare yoy
+node skills/umami/bin/umami.mjs metrics --site example.com --type path --limit 10 --period 30d --expanded
+node skills/umami/bin/umami.mjs pageviews --site example.com --period 30d --unit day
+node skills/umami/bin/umami.mjs events --site example.com --stats --period 7d
+node skills/umami/bin/umami.mjs sessions --site example.com --weekly --period 30d
+node skills/umami/bin/umami.mjs raw /api/websites/{websiteId}/retention --site example.com --period 30d
+```

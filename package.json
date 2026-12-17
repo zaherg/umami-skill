@@ -1,0 +1,28 @@
+{
+  "name": "@zaherg/umami-skill",
+  "version": "0.1.0",
+  "description": "Read-only CLI and AI agent skill for self-hosted Umami v3 analytics.",
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "umami": "skills/umami/bin/umami.mjs"
+  },
+  "files": [
+    "skills/umami",
+    "src",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zaherg/umami-skill.git"
+  },
+  "scripts": {
+    "build": "bun build --target=node --minify --banner '#!/usr/bin/env node' src/cli.ts --outfile skills/umami/bin/umami.mjs && chmod +x skills/umami/bin/umami.mjs",
+    "dev": "bun run src/cli.ts",
+    "prepack": "bun run build",
+    "test": "bun run build && bun test tests/*.test.ts"
+  }
+}

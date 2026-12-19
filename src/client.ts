@@ -25,11 +25,15 @@ export const STAT_KEYS = [
 ] as const;
 
 export type StatKey = (typeof STAT_KEYS)[number];
+export type EntityType = "website" | "link" | "pixel";
 
 export interface Website {
   id: string;
   name: string;
   domain: string;
+  slug?: string | null;
+  url?: string | null;
+  entityType?: EntityType;
   shareId?: string | null;
   teamId?: string | null;
   createdAt?: string | null;
@@ -40,6 +44,49 @@ export interface SiteSummary {
   id: string;
   name: string;
   domain: string;
+  type?: EntityType;
+  slug?: string;
+}
+
+export interface TrackedLink {
+  id: string;
+  name: string;
+  url: string;
+  slug: string;
+  userId?: string | null;
+  teamId?: string | null;
+  createdAt?: string | null;
+  [key: string]: unknown;
+}
+
+export interface TrackingPixel {
+  id: string;
+  name: string;
+  slug: string;
+  userId?: string | null;
+  teamId?: string | null;
+  createdAt?: string | null;
+  [key: string]: unknown;
+}
+
+export interface TeamRecord {
+  id: string;
+  name: string;
+  accessCode?: string | null;
+  createdAt?: string | null;
+  [key: string]: unknown;
+}
+
+export interface BoardRecord {
+  id: string;
+  name: string;
+  description?: string | null;
+  type?: string | null;
+  userId?: string | null;
+  teamId?: string | null;
+  parameters?: unknown;
+  createdAt?: string | null;
+  [key: string]: unknown;
 }
 
 export interface StatBlock {
@@ -245,6 +292,83 @@ export async function apiGet(options: {
   }
 }
 
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(limit, items.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = nextIndex;
+        nextIndex += 1;
+        results[current] = await fn(items[current]!);
+      }
+    }),
+  );
+
+  return results;
+}
+
+export async function fetchAllPages<T extends { id: string }>(options: {
+  baseUrl: string;
+  apiKey: string;
+  path: string;
+  params?: Record<string, string | number | boolean | undefined>;
+  parseItem: (raw: unknown) => T | null;
+  timeoutMs?: number;
+}): Promise<T[]> {
+  const items: T[] = [];
+  const seen = new Set<string>();
+  let page = 1;
+
+  while (page <= 100) {
+    const data = await apiGet({
+      baseUrl: options.baseUrl,
+      apiKey: options.apiKey,
+      path: options.path,
+      params: {
+        ...options.params,
+        page,
+        pageSize: 100,
+      },
+      timeoutMs: options.timeoutMs,
+    });
+
+    if (!isRecord(data) || !Array.isArray(data.data)) {
+      throw new ApiError(
+        null,
+        `Unexpected response shape from ${options.path}: expected an object with a 'data' array.`,
+        "UNEXPECTED_RESPONSE",
+      );
+    }
+
+    const batch = data.data;
+    let added = 0;
+    for (const rawItem of batch) {
+      const parsed = options.parseItem(rawItem);
+      if (parsed && !seen.has(parsed.id)) {
+        seen.add(parsed.id);
+        items.push(parsed);
+        added += 1;
+      }
+    }
+
+    const totalRaw = Number(data.count);
+    const total = Number.isFinite(totalRaw) ? totalRaw : items.length;
+    if (batch.length === 0 || added === 0 || items.length >= total) {
+      break;
+    }
+    page += 1;
+  }
+
+  return items;
+}
+
 function parseWebsite(raw: unknown): Website | null {
   if (!isRecord(raw) || typeof raw.id !== "string") {
     return null;
@@ -257,6 +381,76 @@ function parseWebsite(raw: unknown): Website | null {
   };
 }
 
+function parseLink(raw: unknown): TrackedLink | null {
+  if (!isRecord(raw) || typeof raw.id !== "string") {
+    return null;
+  }
+  return {
+    ...raw,
+    id: raw.id,
+    name: typeof raw.name === "string" ? raw.name : "",
+    url: typeof raw.url === "string" ? raw.url : "",
+    slug: typeof raw.slug === "string" ? raw.slug : "",
+  };
+}
+
+function parsePixel(raw: unknown): TrackingPixel | null {
+  if (!isRecord(raw) || typeof raw.id !== "string") {
+    return null;
+  }
+  return {
+    ...raw,
+    id: raw.id,
+    name: typeof raw.name === "string" ? raw.name : "",
+    slug: typeof raw.slug === "string" ? raw.slug : "",
+  };
+}
+
+function parseTeam(raw: unknown): TeamRecord | null {
+  if (!isRecord(raw) || typeof raw.id !== "string") {
+    return null;
+  }
+  return {
+    ...raw,
+    id: raw.id,
+    name: typeof raw.name === "string" ? raw.name : "",
+  };
+}
+
+function parseBoard(raw: unknown): BoardRecord | null {
+  if (!isRecord(raw) || typeof raw.id !== "string") {
+    return null;
+  }
+  return {
+    ...raw,
+    id: raw.id,
+    name: typeof raw.name === "string" ? raw.name : "",
+  };
+}
+
+function linkToSite(link: TrackedLink): Website {
+  return {
+    ...link,
+    id: link.id,
+    name: link.name,
+    domain: link.url || link.slug,
+    slug: link.slug,
+    url: link.url,
+    entityType: "link",
+  };
+}
+
+function pixelToSite(pixel: TrackingPixel): Website {
+  return {
+    ...pixel,
+    id: pixel.id,
+    name: pixel.name,
+    domain: pixel.slug,
+    slug: pixel.slug,
+    entityType: "pixel",
+  };
+}
+
 export async function listWebsites(options: {
   baseUrl: string;
   apiKey: string;
@@ -264,53 +458,147 @@ export async function listWebsites(options: {
   includeTeams?: boolean;
   timeoutMs?: number;
 }): Promise<Website[]> {
-  const websites: Website[] = [];
-  const seen = new Set<string>();
-  let page = 1;
-
-  while (page <= 100) {
-    const params: Record<string, string | number | boolean | undefined> = {
-      page,
-      pageSize: 100,
+  return fetchAllPages({
+    baseUrl: options.baseUrl,
+    apiKey: options.apiKey,
+    path: "/api/websites",
+    params: {
       includeTeams: options.includeTeams === false ? undefined : true,
       search: options.search,
-    };
-    const data = await apiGet({
-      baseUrl: options.baseUrl,
-      apiKey: options.apiKey,
-      path: "/api/websites",
-      params,
-      timeoutMs: options.timeoutMs,
-    });
+    },
+    parseItem: parseWebsite,
+    timeoutMs: options.timeoutMs,
+  });
+}
 
-    if (!isRecord(data) || !Array.isArray(data.data)) {
-      throw new ApiError(
-        null,
-        "Unexpected response shape from /api/websites: expected an object with a 'data' array.",
-        "UNEXPECTED_RESPONSE",
-      );
-    }
+export async function listTeams(options: {
+  baseUrl: string;
+  apiKey: string;
+  timeoutMs?: number;
+}): Promise<TeamRecord[]> {
+  return fetchAllPages({
+    baseUrl: options.baseUrl,
+    apiKey: options.apiKey,
+    path: "/api/teams",
+    parseItem: parseTeam,
+    timeoutMs: options.timeoutMs,
+  });
+}
 
-    const batch = data.data;
-    let added = 0;
-    for (const item of batch) {
-      const site = parseWebsite(item);
-      if (site && !seen.has(site.id)) {
-        seen.add(site.id);
-        websites.push(site);
-        added += 1;
-      }
-    }
+async function listUserAndTeamEntities<T extends { id: string }>(options: {
+  baseUrl: string;
+  apiKey: string;
+  personalPath: string;
+  teamSubpath: "links" | "pixels" | "boards";
+  parseItem: (raw: unknown) => T | null;
+  search?: string;
+  includeTeams?: boolean;
+  timeoutMs?: number;
+}): Promise<T[]> {
+  const personal = await fetchAllPages({
+    baseUrl: options.baseUrl,
+    apiKey: options.apiKey,
+    path: options.personalPath,
+    params: { search: options.search },
+    parseItem: options.parseItem,
+    timeoutMs: options.timeoutMs,
+  });
 
-    const totalRaw = Number(data.count);
-    const total = Number.isFinite(totalRaw) ? totalRaw : websites.length;
-    if (batch.length === 0 || added === 0 || websites.length >= total) {
-      break;
-    }
-    page += 1;
+  if (options.includeTeams === false) {
+    return personal;
   }
 
-  return websites;
+  let teams: TeamRecord[] = [];
+  try {
+    teams = await listTeams({
+      baseUrl: options.baseUrl,
+      apiKey: options.apiKey,
+      timeoutMs: options.timeoutMs,
+    });
+  } catch (error) {
+    if (!(error instanceof ApiError && (error.status === 403 || error.status === 404))) {
+      throw error;
+    }
+  }
+
+  if (teams.length === 0) {
+    return personal;
+  }
+
+  const teamBatches = await mapWithConcurrency(teams, 5, async (team) => {
+    try {
+      return await fetchAllPages({
+        baseUrl: options.baseUrl,
+        apiKey: options.apiKey,
+        path: `/api/teams/${team.id}/${options.teamSubpath}`,
+        params: { search: options.search },
+        parseItem: options.parseItem,
+        timeoutMs: options.timeoutMs,
+      });
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+        return [];
+      }
+      throw error;
+    }
+  });
+
+  const merged = [...personal];
+  const seen = new Set(personal.map((item) => item.id));
+  for (const batch of teamBatches) {
+    for (const item of batch) {
+      if (!seen.has(item.id)) {
+        seen.add(item.id);
+        merged.push(item);
+      }
+    }
+  }
+  return merged;
+}
+
+export async function listLinks(options: {
+  baseUrl: string;
+  apiKey: string;
+  search?: string;
+  includeTeams?: boolean;
+  timeoutMs?: number;
+}): Promise<TrackedLink[]> {
+  return listUserAndTeamEntities({
+    ...options,
+    personalPath: "/api/links",
+    teamSubpath: "links",
+    parseItem: parseLink,
+  });
+}
+
+export async function listPixels(options: {
+  baseUrl: string;
+  apiKey: string;
+  search?: string;
+  includeTeams?: boolean;
+  timeoutMs?: number;
+}): Promise<TrackingPixel[]> {
+  return listUserAndTeamEntities({
+    ...options,
+    personalPath: "/api/pixels",
+    teamSubpath: "pixels",
+    parseItem: parsePixel,
+  });
+}
+
+export async function listBoards(options: {
+  baseUrl: string;
+  apiKey: string;
+  search?: string;
+  includeTeams?: boolean;
+  timeoutMs?: number;
+}): Promise<BoardRecord[]> {
+  return listUserAndTeamEntities({
+    ...options,
+    personalPath: "/api/boards",
+    teamSubpath: "boards",
+    parseItem: parseBoard,
+  });
 }
 
 function normalizeDomain(value: string): string {
@@ -327,6 +615,10 @@ export function toSiteSummary(site: Website): SiteSummary {
     id: site.id,
     name: site.name,
     domain: site.domain,
+    ...(site.entityType && site.entityType !== "website" ? { type: site.entityType } : {}),
+    ...(site.entityType && site.entityType !== "website" && typeof site.slug === "string" && site.slug
+      ? { slug: site.slug }
+      : {}),
   };
 }
 
@@ -334,6 +626,7 @@ export async function resolveSite(options: {
   baseUrl: string;
   apiKey: string;
   identifier: string;
+  websitesOnly?: boolean;
   timeoutMs?: number;
 }): Promise<Website> {
   const ident = options.identifier.trim();
@@ -358,6 +651,45 @@ export async function resolveSite(options: {
         throw error;
       }
     }
+
+    if (!options.websitesOnly) {
+      // Umami v3 uses /api/websites/{id}/* analytics routes for tracked Links and Pixels,
+      // while GET /api/websites/{id} returns null for non-website entities.
+      try {
+        const rawLink = await apiGet({
+          baseUrl: options.baseUrl,
+          apiKey: options.apiKey,
+          path: `/api/links/${ident}`,
+          timeoutMs: options.timeoutMs,
+        });
+        const link = parseLink(rawLink);
+        if (link) {
+          return linkToSite(link);
+        }
+      } catch (error) {
+        if (!(error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404))) {
+          throw error;
+        }
+      }
+
+      try {
+        const rawPixel = await apiGet({
+          baseUrl: options.baseUrl,
+          apiKey: options.apiKey,
+          path: `/api/pixels/${ident}`,
+          timeoutMs: options.timeoutMs,
+        });
+        const pixel = parsePixel(rawPixel);
+        if (pixel) {
+          return pixelToSite(pixel);
+        }
+      } catch (error) {
+        if (!(error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 404))) {
+          throw error;
+        }
+      }
+    }
+
     throw new CliError(`Site '${ident}' not found.`, { code: "SITE_NOT_FOUND" });
   }
 
@@ -392,15 +724,70 @@ export async function resolveSite(options: {
     );
   }
 
-  const suggestions = websites.filter(
-    (w) => w.name.toLowerCase().includes(lower) || w.domain.toLowerCase().includes(lower),
+  let extraEntities: Website[] = [];
+  if (!options.websitesOnly) {
+    const [links, pixels] = await Promise.all([
+      listLinks({
+        baseUrl: options.baseUrl,
+        apiKey: options.apiKey,
+        includeTeams: true,
+        timeoutMs: options.timeoutMs,
+      }).catch((error) => {
+        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+          return [] as TrackedLink[];
+        }
+        throw error;
+      }),
+      listPixels({
+        baseUrl: options.baseUrl,
+        apiKey: options.apiKey,
+        includeTeams: true,
+        timeoutMs: options.timeoutMs,
+      }).catch((error) => {
+        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+          return [] as TrackingPixel[];
+        }
+        throw error;
+      }),
+    ]);
+
+    extraEntities = [...links.map(linkToSite), ...pixels.map(pixelToSite)];
+    const entityMatches = extraEntities.filter((item) => {
+      const slug = (item.slug ?? "").trim().toLowerCase();
+      const name = item.name.trim().toLowerCase();
+      return slug === lower || name === lower;
+    });
+
+    if (entityMatches.length === 1) {
+      return entityMatches[0]!;
+    }
+    if (entityMatches.length > 1) {
+      const choices = entityMatches
+        .map((item) => `${item.name} (${item.entityType}:${item.slug ?? item.domain}, ${item.id})`)
+        .join(", ");
+      throw new CliError(
+        `Identifier '${ident}' matched multiple links/pixels: ${choices}. Pass the exact UUID.`,
+        { code: "AMBIGUOUS_SITE" },
+      );
+    }
+  }
+
+  const allCandidates = [...websites, ...extraEntities];
+  const suggestions = allCandidates.filter(
+    (w) =>
+      w.name.toLowerCase().includes(lower) ||
+      w.domain.toLowerCase().includes(lower) ||
+      (typeof w.slug === "string" && w.slug.toLowerCase().includes(lower)),
   );
-  const formatList = (list: Website[]) =>
-    list.map((w) => `${w.name} (${w.domain}, ${w.id})`).join(", ");
+  const formatItem = (w: Website) =>
+    w.entityType && w.entityType !== "website"
+      ? `${w.name} (${w.entityType}:${w.slug ?? w.domain}, ${w.id})`
+      : `${w.name} (${w.domain}, ${w.id})`;
+  const formatList = (list: Website[]) => list.map(formatItem).join(", ");
   const hint =
     suggestions.length > 0
-      ? ` Did you mean: ${formatList(suggestions)}? Pass the exact domain, name, or UUID.`
-      : ` Accessible websites: ${websites.length > 0 ? formatList(websites) : "none"}.`;
+      ? ` Did you mean: ${formatList(suggestions)}? Pass the exact domain, slug, name, or UUID.`
+      : ` Accessible targets: ${allCandidates.length > 0 ? formatList(allCandidates) : "none"}.`;
   throw new CliError(`Site '${ident}' not found.${hint}`, {
     code: "SITE_NOT_FOUND",
   });

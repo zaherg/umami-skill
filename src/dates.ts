@@ -12,6 +12,7 @@ export const PERIODS = [
   "6m",
   "12m",
   "1y",
+  "all",
   "0day",
   "24hour",
   "0week",
@@ -353,6 +354,12 @@ export function resolvePeriodRange(
       return {
         startAt: zonedTimeToUtcMs(z.year, 1, 1, 0, 0, 0, 0, timeZone),
         endAt: zonedTimeToUtcMs(z.year, 12, 31, 23, 59, 59, 999, timeZone),
+      };
+    case "all":
+      // Matches Umami's DEFAULT_RESET_DATE ('2000-01-01') when no site daterange is queried.
+      return {
+        startAt: Date.UTC(2000, 0, 1, 0, 0, 0, 0),
+        endAt: nowMs,
       };
     default:
       throw new CliError(

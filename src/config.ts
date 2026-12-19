@@ -488,12 +488,11 @@ export function redactSecret(text: string, secret?: string): string {
   return out;
 }
 
+const SENSITIVE_FIELD_KEYS = new Set(["token", "authKey", "accessCode"]);
+
 export function sanitizeOutputValue(value: unknown, secret?: string): unknown {
-  if (!secret) {
-    return value;
-  }
   if (typeof value === "string") {
-    return value.includes(secret) ? value.split(secret).join("[REDACTED]") : value;
+    return secret && value.includes(secret) ? value.split(secret).join("[REDACTED]") : value;
   }
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeOutputValue(item, secret));
@@ -501,7 +500,7 @@ export function sanitizeOutputValue(value: unknown, secret?: string): unknown {
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      if (k === "token" && typeof v === "string" && v === secret) {
+      if (SENSITIVE_FIELD_KEYS.has(k) && typeof v === "string" && v.length > 0) {
         out[k] = "[REDACTED]";
       } else {
         out[k] = sanitizeOutputValue(v, secret);

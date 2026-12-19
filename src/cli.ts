@@ -6,8 +6,14 @@ import {
   computeDerived,
   DEFAULT_TIMEOUT_MS,
   extractActiveCount,
+  fetchAllPages,
   isRecord,
+  listBoards,
+  listLinks,
+  listPixels,
+  listTeams,
   listWebsites,
+  mapWithConcurrency,
   normalizeStats,
   parseStrictNumber,
   resolveSite,
@@ -32,7 +38,20 @@ import {
   type ResolvedConfig,
 } from "./config.ts";
 import { resolveDateRange, resolveTimeUnit, type ResolvedDateRange } from "./dates.ts";
-import { CLI_VERSION, COMMAND_HELP, METRIC_TYPES, ROOT_HELP } from "./help.ts";
+import {
+  BREAKDOWN_DIMENSIONS,
+  CLI_VERSION,
+  COMMAND_HELP,
+  ERROR_STATUSES,
+  ERROR_VALUE_TYPES,
+  FILTER_COLUMN_NAMES,
+  METRIC_TYPES,
+  PERFORMANCE_METRICS,
+  PERFORMANCE_METRIC_TYPES,
+  REVENUE_METRIC_TYPES,
+  ROOT_HELP,
+  SAVED_BREAKDOWN_FIELDS,
+} from "./help.ts";
 
 type OptionSpec = Record<
   string,
@@ -67,6 +86,14 @@ interface CommandDef {
 }
 
 const METRIC_TYPE_SET = new Set<string>(METRIC_TYPES);
+const FILTER_COLUMN_SET = new Set<string>(FILTER_COLUMN_NAMES);
+const BREAKDOWN_DIMENSION_SET = new Set<string>(BREAKDOWN_DIMENSIONS);
+const SAVED_BREAKDOWN_FIELD_SET = new Set<string>(SAVED_BREAKDOWN_FIELDS);
+const PERFORMANCE_METRIC_SET = new Set<string>(PERFORMANCE_METRICS);
+const PERFORMANCE_METRIC_TYPE_SET = new Set<string>(PERFORMANCE_METRIC_TYPES);
+const REVENUE_METRIC_TYPE_SET = new Set<string>(REVENUE_METRIC_TYPES);
+const ERROR_STATUS_SET = new Set<string>(ERROR_STATUSES);
+const ERROR_VALUE_TYPE_SET = new Set<string>(ERROR_VALUE_TYPES);
 const STDIN_READ_TIMEOUT_MS = 5_000;
 
 const COMMON_OPTIONS: OptionSpec = {
@@ -205,6 +232,7 @@ function timeoutFromValues(values: ParsedValues): number {
 
 function parseExtraParams(items: string[]): Record<string, string> {
   const params: Record<string, string> = {};
+  const filterCounts: Record<string, number> = {};
   for (const item of items) {
     const idx = item.indexOf("=");
     if (idx <= 0) {
@@ -219,9 +247,118 @@ function parseExtraParams(items: string[]): Record<string, string> {
         code: "INVALID_ARGS",
       });
     }
-    params[key] = item.slice(idx + 1);
+    const value = item.slice(idx + 1);
+    if (FILTER_COLUMN_SET.has(key)) {
+      const count = filterCounts[key] ?? 0;
+      filterCounts[key] = count + 1;
+      let targetKey = count === 0 ? key : `${key}${count}`;
+      let suffix = count === 0 ? 1 : count;
+      while (targetKey in params) {
+        targetKey = `${key}${suffix}`;
+        suffix += 1;
+      }
+      params[targetKey] = value;
+    } else {
+      params[key] = value;
+    }
   }
   return params;
+}
+
+function validatePathSegment(raw: string, flag: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || /[/?#\\\s]/.test(trimmed) || trimmed === "." || trimmed === "..") {
+    throw new CliError(`Invalid ${flag} '${raw}'.`, { code: "INVALID_ARGS" });
+  }
+  return encodeURIComponent(trimmed);
+}
+
+function enumVal<T extends string>(
+  values: ParsedValues,
+  key: string,
+  allowed: Set<string>,
+  allowedList: readonly T[],
+): T | undefined {
+  const raw = strVal(values, key);
+  if (raw === undefined) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (!allowed.has(trimmed)) {
+    throw new CliError(
+      `Invalid --${key} '${raw}'. Valid values: ${allowedList.join(", ")}.`,
+      { code: "INVALID_ARGS" },
+    );
+  }
+  return trimmed as T;
+}
+
+function parseFunnelSteps(
+  stepItems: string[],
+  rawJsonSteps: string | undefined,
+): Array<{ type: "path" | "event"; value: string; filters?: unknown }> {
+  if (stepItems.length > 0 && rawJsonSteps !== undefined) {
+    throw new CliError("Use either repeatable --step or --steps <JSON>, not both.", {
+      code: "INVALID_ARGS",
+    });
+  }
+
+  let parsed: Array<{ type: "path" | "event"; value: string; filters?: unknown }> = [];
+
+  if (rawJsonSteps !== undefined) {
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(rawJsonSteps);
+    } catch {
+      throw new CliError("--steps must be valid JSON (array of {type, value} step objects).", {
+        code: "INVALID_ARGS",
+      });
+    }
+    if (!Array.isArray(decoded)) {
+      throw new CliError("--steps must be a JSON array of 2 to 8 step objects.", {
+        code: "INVALID_ARGS",
+      });
+    }
+    parsed = decoded.map((item, idx) => {
+      if (
+        !isRecord(item) ||
+        (item.type !== "path" && item.type !== "event") ||
+        typeof item.value !== "string" ||
+        !item.value.trim()
+      ) {
+        throw new CliError(
+          `Invalid step at index ${idx} in --steps: expected {"type":"path"|"event","value":"..."}.`,
+          { code: "INVALID_ARGS" },
+        );
+      }
+      return {
+        type: item.type,
+        value: item.value.trim(),
+        ...(item.filters !== undefined ? { filters: item.filters } : {}),
+      };
+    });
+  } else {
+    parsed = stepItems.map((spec) => {
+      const idx = spec.indexOf(":");
+      const type = idx > 0 ? spec.slice(0, idx).trim() : "";
+      const value = idx > 0 ? spec.slice(idx + 1).trim() : "";
+      if ((type !== "path" && type !== "event") || !value) {
+        throw new CliError(
+          `Invalid --step '${spec}'. Expected 'path:<URL_PATH>' or 'event:<EVENT_NAME>' (for example --step path:/pricing or --step event:signup).`,
+          { code: "INVALID_ARGS" },
+        );
+      }
+      return { type, value };
+    });
+  }
+
+  if (parsed.length < 2 || parsed.length > 8) {
+    throw new CliError(
+      `Ad-hoc funnels require between 2 and 8 steps (got ${parsed.length}).`,
+      { code: "INVALID_ARGS" },
+    );
+  }
+  return parsed;
 }
 
 function compareFromValues(values: ParsedValues): "prev" | "yoy" | undefined {
@@ -244,6 +381,62 @@ function rangeFromValues(values: ParsedValues, defaultTimezone: string): Resolve
     end: strVal(values, "end"),
     timezone: strVal(values, "timezone") ?? defaultTimezone,
   });
+}
+
+async function resolveCommandRange(options: {
+  values: ParsedValues;
+  creds: Credentials;
+  site?: { id: string };
+  timeoutMs: number;
+}): Promise<ResolvedDateRange> {
+  const range = rangeFromValues(options.values, options.creds.timezone);
+  if (range.period !== "all" || !options.site) {
+    return range;
+  }
+
+  const raw = await apiGet({
+    baseUrl: options.creds.url,
+    apiKey: options.creds.key,
+    path: `/api/websites/${options.site.id}/daterange`,
+    timeoutMs: options.timeoutMs,
+  });
+
+  if (isRecord(raw)) {
+    const rawStart =
+      typeof raw.startDate === "string"
+        ? raw.startDate
+        : typeof raw.mindate === "string"
+          ? raw.mindate
+          : undefined;
+    const rawEnd =
+      typeof raw.endDate === "string"
+        ? raw.endDate
+        : typeof raw.maxdate === "string"
+          ? raw.maxdate
+          : undefined;
+
+    if (rawStart) {
+      const parsedStart = Date.parse(rawStart);
+      if (Number.isFinite(parsedStart) && parsedStart >= 0) {
+        const nowMs = Date.now();
+        const parsedEnd = rawEnd ? Date.parse(rawEnd) : Number.NaN;
+        const startAt = Math.min(parsedStart, nowMs);
+        const endAt = Number.isFinite(parsedEnd) ? Math.max(nowMs, parsedEnd) : nowMs;
+        return {
+          startAt,
+          endAt,
+          startIso: new Date(startAt).toISOString(),
+          endIso: new Date(endAt).toISOString(),
+          timezone: range.timezone,
+          period: "all",
+        };
+      }
+    }
+  }
+
+  // Empty site with zero recorded events: bound to today so unit selection stays clean.
+  const today = resolveDateRange({ period: "today", timezone: range.timezone });
+  return { ...today, period: "all" };
 }
 
 function rangeQueryParams(range: ResolvedDateRange): Record<string, string | number> {
@@ -415,28 +608,6 @@ async function verifyConnection(
     heartbeat: { ok: hbOk, latencyMs: hbLatency },
     auth: { ok: true, accessibleWebsites: count, latencyMs: authLatency },
   };
-}
-
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  const workerCount = Math.min(limit, items.length);
-
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
-        const current = nextIndex;
-        nextIndex += 1;
-        results[current] = await fn(items[current]!);
-      }
-    }),
-  );
-
-  return results;
 }
 
 function normalizeExpandedMetricRow(raw: unknown, index: number): Record<string, unknown> {
@@ -719,6 +890,7 @@ const COMMANDS: Record<string, CommandDef> = {
           baseUrl: creds!.url,
           apiKey: creds!.key,
           identifier: siteArg,
+          websitesOnly: true,
           timeoutMs,
         });
         return { website };
@@ -824,7 +996,12 @@ const COMMANDS: Record<string, CommandDef> = {
         };
       }
 
-      const range = rangeFromValues(values, creds!.timezone);
+      const range = await resolveCommandRange({
+        values,
+        creds: creds!,
+        site: singleSiteMode ? targets[0] : undefined,
+        timeoutMs,
+      });
       const compare = compareFromValues(values) ?? "prev";
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
@@ -932,7 +1109,7 @@ const COMMANDS: Record<string, CommandDef> = {
     requiresAuth: true,
     requiresSite: true,
     async run({ values, creds, site, timeoutMs }) {
-      const range = rangeFromValues(values, creds!.timezone);
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
       const compare = compareFromValues(values) ?? "prev";
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
@@ -1007,7 +1184,7 @@ const COMMANDS: Record<string, CommandDef> = {
     requiresAuth: true,
     requiresSite: true,
     async run({ values, creds, site, timeoutMs }) {
-      const range = rangeFromValues(values, creds!.timezone);
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
       const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
       const compare = compareFromValues(values);
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
@@ -1061,7 +1238,7 @@ const COMMANDS: Record<string, CommandDef> = {
       const limit = intVal(values, "limit", { min: 1 });
       const offset = intVal(values, "offset", { min: 0 });
       const search = strVal(values, "search");
-      const range = rangeFromValues(values, creds!.timezone);
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
       const endpoint = expanded
@@ -1128,7 +1305,7 @@ const COMMANDS: Record<string, CommandDef> = {
         });
       }
 
-      const range = rangeFromValues(values, creds!.timezone);
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
       if (isSeries) {
@@ -1175,6 +1352,9 @@ const COMMANDS: Record<string, CommandDef> = {
       ...SITE_OPTION,
       ...RANGE_OPTIONS,
       ...PARAM_OPTIONS,
+      id: { type: "string" },
+      activity: { type: "boolean" },
+      properties: { type: "boolean" },
       stats: { type: "boolean" },
       weekly: { type: "boolean" },
       limit: { type: "string" },
@@ -1184,15 +1364,78 @@ const COMMANDS: Record<string, CommandDef> = {
     requiresAuth: true,
     requiresSite: true,
     async run({ values, creds, site, timeoutMs }) {
+      const sessionIdArg = strVal(values, "id");
+      const isActivity = boolVal(values, "activity");
+      const isProperties = boolVal(values, "properties");
       const isStats = boolVal(values, "stats");
       const isWeekly = boolVal(values, "weekly");
-      if (isStats && isWeekly) {
-        throw new CliError("Use either --stats or --weekly, not both.", {
+
+      const topModes = [sessionIdArg !== undefined, isStats, isWeekly].filter(Boolean).length;
+      if (topModes > 1) {
+        throw new CliError("Combine at most one of --id, --stats, or --weekly.", {
+          code: "INVALID_ARGS",
+        });
+      }
+      if ((isActivity || isProperties) && sessionIdArg === undefined) {
+        throw new CliError("--activity and --properties require --id <SESSION_ID>.", {
+          code: "INVALID_ARGS",
+        });
+      }
+      if (isActivity && isProperties) {
+        throw new CliError("Use either --activity or --properties with --id, not both.", {
           code: "INVALID_ARGS",
         });
       }
 
-      const range = rangeFromValues(values, creds!.timezone);
+      if (sessionIdArg !== undefined) {
+        const sessionSeg = validatePathSegment(sessionIdArg, "--id");
+        if (isProperties) {
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/sessions/${sessionSeg}/properties`,
+            timeoutMs,
+          });
+          return {
+            site: toSiteSummary(site!),
+            sessionId: sessionIdArg.trim(),
+            mode: "properties",
+            data,
+          };
+        }
+        if (isActivity) {
+          const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+          const extraParams = parseExtraParams(multiStrVal(values, "param"));
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/sessions/${sessionSeg}/activity`,
+            params: { startAt: range.startAt, endAt: range.endAt, ...extraParams },
+            timeoutMs,
+          });
+          return {
+            site: toSiteSummary(site!),
+            sessionId: sessionIdArg.trim(),
+            range,
+            mode: "activity",
+            data,
+          };
+        }
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/sessions/${sessionSeg}`,
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          sessionId: sessionIdArg.trim(),
+          mode: "detail",
+          session: data,
+        };
+      }
+
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
       if (isStats) {
@@ -1229,6 +1472,1232 @@ const COMMANDS: Record<string, CommandDef> = {
         timeoutMs,
       });
       return { site: toSiteSummary(site!), range, mode: "list", data };
+    },
+  },
+
+  links: {
+    help: COMMAND_HELP.links!,
+    options: {
+      search: { type: "string" },
+      id: { type: "string" },
+      "no-teams": { type: "boolean" },
+    },
+    requiresAuth: true,
+    async run({ values, creds, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      if (idArg !== undefined) {
+        const seg = validatePathSegment(idArg, "--id");
+        const link = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/links/${seg}`,
+          timeoutMs,
+        });
+        if (!isRecord(link) || typeof link.id !== "string") {
+          throw new CliError(`Link '${idArg.trim()}' not found.`, { code: "NOT_FOUND" });
+        }
+        return { link };
+      }
+      const links = await listLinks({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        search: strVal(values, "search"),
+        includeTeams: !boolVal(values, "no-teams"),
+        timeoutMs,
+      });
+      return { count: links.length, links };
+    },
+  },
+
+  pixels: {
+    help: COMMAND_HELP.pixels!,
+    options: {
+      search: { type: "string" },
+      id: { type: "string" },
+      "no-teams": { type: "boolean" },
+    },
+    requiresAuth: true,
+    async run({ values, creds, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      if (idArg !== undefined) {
+        const seg = validatePathSegment(idArg, "--id");
+        const pixel = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/pixels/${seg}`,
+          timeoutMs,
+        });
+        if (!isRecord(pixel) || typeof pixel.id !== "string") {
+          throw new CliError(`Pixel '${idArg.trim()}' not found.`, { code: "NOT_FOUND" });
+        }
+        return { pixel };
+      }
+      const pixels = await listPixels({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        search: strVal(values, "search"),
+        includeTeams: !boolVal(values, "no-teams"),
+        timeoutMs,
+      });
+      return { count: pixels.length, pixels };
+    },
+  },
+
+  teams: {
+    help: COMMAND_HELP.teams!,
+    options: {
+      id: { type: "string" },
+      members: { type: "boolean" },
+    },
+    requiresAuth: true,
+    async run({ values, creds, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      const includeMembers = boolVal(values, "members");
+      if (includeMembers && idArg === undefined) {
+        throw new CliError("--members requires --id <TEAM_ID>.", { code: "INVALID_ARGS" });
+      }
+      if (idArg !== undefined) {
+        const seg = validatePathSegment(idArg, "--id");
+        const team = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/teams/${seg}`,
+          timeoutMs,
+        });
+        if (!isRecord(team) || typeof team.id !== "string") {
+          throw new CliError(`Team '${idArg.trim()}' not found.`, { code: "NOT_FOUND" });
+        }
+        if (!includeMembers) {
+          return { team };
+        }
+        const members = await fetchAllPages({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/teams/${seg}/users`,
+          parseItem: (raw) => {
+            if (!isRecord(raw)) {
+              return null;
+            }
+            const id =
+              typeof raw.id === "string"
+                ? raw.id
+                : typeof raw.userId === "string"
+                  ? raw.userId
+                  : null;
+            return id ? { ...raw, id } : null;
+          },
+          timeoutMs,
+        });
+        return { team, memberCount: members.length, members };
+      }
+      const teams = await listTeams({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        timeoutMs,
+      });
+      return { count: teams.length, teams };
+    },
+  },
+
+  boards: {
+    help: COMMAND_HELP.boards!,
+    options: {
+      search: { type: "string" },
+      id: { type: "string" },
+      dashboard: { type: "boolean" },
+      "no-teams": { type: "boolean" },
+    },
+    requiresAuth: true,
+    async run({ values, creds, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      const isDashboard = boolVal(values, "dashboard");
+      if (idArg !== undefined && isDashboard) {
+        throw new CliError("Use either --id or --dashboard, not both.", { code: "INVALID_ARGS" });
+      }
+      if (isDashboard) {
+        const board = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: "/api/dashboard",
+          timeoutMs,
+        });
+        return { board };
+      }
+      if (idArg !== undefined) {
+        const seg = validatePathSegment(idArg, "--id");
+        const board = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/boards/${seg}`,
+          timeoutMs,
+        });
+        if (!isRecord(board) || typeof board.id !== "string") {
+          throw new CliError(`Board '${idArg.trim()}' not found.`, { code: "NOT_FOUND" });
+        }
+        return { board };
+      }
+      const boards = await listBoards({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        search: strVal(values, "search"),
+        includeTeams: !boolVal(values, "no-teams"),
+        timeoutMs,
+      });
+      return { count: boards.length, boards };
+    },
+  },
+
+  retention: {
+    help: COMMAND_HELP.retention!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/retention`,
+        params: { ...rangeQueryParams(range), ...extraParams },
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), range, data };
+    },
+  },
+
+  breakdown: {
+    help: COMMAND_HELP.breakdown!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      fields: { type: "string", multiple: true },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const rawFields = multiStrVal(values, "fields")
+        .flatMap((entry) => entry.split(","))
+        .map((f) => f.trim())
+        .filter(Boolean);
+      const fields = Array.from(new Set(rawFields));
+      if (fields.length === 0) {
+        throw new CliError(
+          `--fields <DIM1,DIM2,...> is required for 'breakdown'. Valid dimensions: ${BREAKDOWN_DIMENSIONS.join(", ")}.`,
+          { code: "MISSING_ARG" },
+        );
+      }
+      for (const field of fields) {
+        if (!BREAKDOWN_DIMENSION_SET.has(field)) {
+          throw new CliError(
+            `Unsupported breakdown field '${field}'. Valid dimensions: ${BREAKDOWN_DIMENSIONS.join(", ")}.`,
+            { code: "INVALID_ARGS" },
+          );
+        }
+      }
+
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/breakdown`,
+        params: {
+          ...rangeQueryParams(range),
+          fields: JSON.stringify(fields),
+          ...extraParams,
+        },
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), range, fields, data };
+    },
+  },
+
+  journeys: {
+    help: COMMAND_HELP.journeys!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      steps: { type: "string" },
+      "start-step": { type: "string" },
+      "end-step": { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const steps = intVal(values, "steps", { min: 2, max: 7 }) ?? 3;
+      const startStep = strVal(values, "start-step")?.trim() || undefined;
+      const endStep = strVal(values, "end-step")?.trim() || undefined;
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/journeys`,
+        params: {
+          ...rangeQueryParams(range),
+          steps,
+          startStep,
+          endStep,
+          ...extraParams,
+        },
+        timeoutMs,
+      });
+      return {
+        site: toSiteSummary(site!),
+        range,
+        steps,
+        ...(startStep ? { startStep } : {}),
+        ...(endStep ? { endStep } : {}),
+        data,
+      };
+    },
+  },
+
+  attribution: {
+    help: COMMAND_HELP.attribution!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      type: { type: "string" },
+      step: { type: "string" },
+      model: { type: "string" },
+      currency: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const type = strVal(values, "type")?.trim();
+      if (type !== "path" && type !== "event") {
+        throw new CliError("--type <path|event> is required for 'attribution'.", {
+          code: type ? "INVALID_ARGS" : "MISSING_ARG",
+        });
+      }
+      const step = strVal(values, "step")?.trim();
+      if (!step) {
+        throw new CliError("--step <TARGET> is required for 'attribution'.", {
+          code: "MISSING_ARG",
+        });
+      }
+      const model = strVal(values, "model")?.trim() ?? "first-click";
+      if (model !== "first-click" && model !== "last-click") {
+        throw new CliError("Invalid --model. Expected 'first-click' or 'last-click'.", {
+          code: "INVALID_ARGS",
+        });
+      }
+      const currency = strVal(values, "currency")?.trim().toUpperCase() || undefined;
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/attribution`,
+        params: {
+          ...rangeQueryParams(range),
+          model,
+          type,
+          step,
+          currency,
+          ...extraParams,
+        },
+        timeoutMs,
+      });
+      return {
+        site: toSiteSummary(site!),
+        range,
+        model,
+        type,
+        step,
+        ...(currency ? { currency } : {}),
+        data,
+      };
+    },
+  },
+
+  goals: {
+    help: COMMAND_HELP.goals!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      id: { type: "string" },
+      stats: { type: "boolean" },
+      summary: { type: "boolean" },
+      chart: { type: "boolean" },
+      breakdown: { type: "string" },
+      definition: { type: "boolean" },
+      type: { type: "string" },
+      value: { type: "string" },
+      search: { type: "string" },
+      unit: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      const typeArg = strVal(values, "type")?.trim();
+      const valueArg = strVal(values, "value")?.trim();
+      const isStats = boolVal(values, "stats");
+      const isSummary = boolVal(values, "summary");
+      const isChart = boolVal(values, "chart");
+      const breakdownField = enumVal(
+        values,
+        "breakdown",
+        SAVED_BREAKDOWN_FIELD_SET,
+        SAVED_BREAKDOWN_FIELDS,
+      );
+      const isDefinition = boolVal(values, "definition");
+
+      if (idArg !== undefined) {
+        if (typeArg !== undefined || valueArg !== undefined) {
+          throw new CliError("Do not combine --id with ad-hoc --type/--value.", {
+            code: "INVALID_ARGS",
+          });
+        }
+        const subModes = [
+          isStats,
+          isSummary,
+          isChart,
+          breakdownField !== undefined,
+          isDefinition,
+        ].filter(Boolean).length;
+        if (subModes > 1) {
+          throw new CliError(
+            "Combine at most one of --stats, --summary, --chart, --breakdown, or --definition with --id.",
+            { code: "INVALID_ARGS" },
+          );
+        }
+        const goalSeg = validatePathSegment(idArg, "--id");
+        const goalId = idArg.trim();
+
+        if (isDefinition) {
+          const goal = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/goals/${goalSeg}`,
+            timeoutMs,
+          });
+          return { site: toSiteSummary(site!), goalId, mode: "definition", goal };
+        }
+
+        const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+        const extraParams = parseExtraParams(multiStrVal(values, "param"));
+
+        if (breakdownField !== undefined) {
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/goals/${goalSeg}/breakdown`,
+            params: { ...rangeQueryParams(range), field: breakdownField, ...extraParams },
+            timeoutMs,
+          });
+          return {
+            site: toSiteSummary(site!),
+            goalId,
+            range,
+            mode: "breakdown",
+            field: breakdownField,
+            data,
+          };
+        }
+
+        if (isChart) {
+          const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/goals/${goalSeg}/chart`,
+            params: { ...rangeQueryParams(range), unit, ...extraParams },
+            timeoutMs,
+          });
+          return { site: toSiteSummary(site!), goalId, range, mode: "chart", unit, data };
+        }
+
+        const subRoute = isSummary ? "summary" : "stats";
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/goals/${goalSeg}/${subRoute}`,
+          params: { ...rangeQueryParams(range), ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), goalId, range, mode: subRoute, data };
+      }
+
+      if (isStats || isSummary || isChart || breakdownField !== undefined || isDefinition) {
+        throw new CliError(
+          "--stats, --summary, --chart, --breakdown, and --definition require --id <GOAL_ID>.",
+          { code: "INVALID_ARGS" },
+        );
+      }
+
+      if (typeArg !== undefined || valueArg !== undefined) {
+        if ((typeArg !== "path" && typeArg !== "event") || !valueArg) {
+          throw new CliError(
+            "Ad-hoc goal queries require both --type <path|event> and --value <TARGET>.",
+            { code: "INVALID_ARGS" },
+          );
+        }
+        const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+        const extraParams = parseExtraParams(multiStrVal(values, "param"));
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/goals/stats`,
+          params: {
+            ...rangeQueryParams(range),
+            type: typeArg,
+            value: valueArg,
+            ...extraParams,
+          },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "adhoc-stats",
+          type: typeArg,
+          value: valueArg,
+          data,
+        };
+      }
+
+      const goals = await fetchAllPages({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/goals`,
+        params: { search: strVal(values, "search") },
+        parseItem: (raw) =>
+          isRecord(raw) && typeof raw.id === "string" ? (raw as { id: string }) : null,
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), count: goals.length, goals };
+    },
+  },
+
+  funnels: {
+    help: COMMAND_HELP.funnels!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      id: { type: "string" },
+      stats: { type: "boolean" },
+      chart: { type: "boolean" },
+      times: { type: "boolean" },
+      breakdown: { type: "string" },
+      definition: { type: "boolean" },
+      step: { type: "string", multiple: true },
+      steps: { type: "string" },
+      window: { type: "string" },
+      strict: { type: "boolean" },
+      search: { type: "string" },
+      unit: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      const stepSpecs = multiStrVal(values, "step");
+      const rawStepsJson = strVal(values, "steps");
+      const isStats = boolVal(values, "stats");
+      const isChart = boolVal(values, "chart");
+      const isTimes = boolVal(values, "times");
+      const breakdownField = enumVal(
+        values,
+        "breakdown",
+        SAVED_BREAKDOWN_FIELD_SET,
+        SAVED_BREAKDOWN_FIELDS,
+      );
+      const isDefinition = boolVal(values, "definition");
+
+      if (idArg !== undefined) {
+        if (stepSpecs.length > 0 || rawStepsJson !== undefined) {
+          throw new CliError("Do not combine --id with ad-hoc --step/--steps.", {
+            code: "INVALID_ARGS",
+          });
+        }
+        const subModes = [
+          isStats,
+          isChart,
+          isTimes,
+          breakdownField !== undefined,
+          isDefinition,
+        ].filter(Boolean).length;
+        if (subModes > 1) {
+          throw new CliError(
+            "Combine at most one of --stats, --chart, --times, --breakdown, or --definition with --id.",
+            { code: "INVALID_ARGS" },
+          );
+        }
+        const funnelSeg = validatePathSegment(idArg, "--id");
+        const funnelId = idArg.trim();
+
+        if (isDefinition) {
+          const funnel = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/funnels/${funnelSeg}`,
+            timeoutMs,
+          });
+          return { site: toSiteSummary(site!), funnelId, mode: "definition", funnel };
+        }
+
+        const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+        const extraParams = parseExtraParams(multiStrVal(values, "param"));
+
+        if (breakdownField !== undefined) {
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/funnels/${funnelSeg}/breakdown`,
+            params: { ...rangeQueryParams(range), field: breakdownField, ...extraParams },
+            timeoutMs,
+          });
+          return {
+            site: toSiteSummary(site!),
+            funnelId,
+            range,
+            mode: "breakdown",
+            field: breakdownField,
+            data,
+          };
+        }
+
+        if (isChart) {
+          const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/funnels/${funnelSeg}/chart`,
+            params: { ...rangeQueryParams(range), unit, ...extraParams },
+            timeoutMs,
+          });
+          return { site: toSiteSummary(site!), funnelId, range, mode: "chart", unit, data };
+        }
+
+        const subRoute = isTimes ? "times" : "stats";
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/funnels/${funnelSeg}/${subRoute}`,
+          params: { ...rangeQueryParams(range), ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), funnelId, range, mode: subRoute, data };
+      }
+
+      if (isStats || isChart || isTimes || breakdownField !== undefined || isDefinition) {
+        throw new CliError(
+          "--stats, --chart, --times, --breakdown, and --definition require --id <FUNNEL_ID>.",
+          { code: "INVALID_ARGS" },
+        );
+      }
+
+      if (stepSpecs.length > 0 || rawStepsJson !== undefined) {
+        const steps = parseFunnelSteps(stepSpecs, rawStepsJson);
+        const windowMinutes = intVal(values, "window", { min: 1 }) ?? 60;
+        const strict = boolVal(values, "strict");
+        const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+        const extraParams = parseExtraParams(multiStrVal(values, "param"));
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/funnels/stats`,
+          params: {
+            ...rangeQueryParams(range),
+            window: windowMinutes,
+            ...(strict ? { strict: "true" } : {}),
+            steps: JSON.stringify(steps),
+            ...extraParams,
+          },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "adhoc-stats",
+          window: windowMinutes,
+          ...(strict ? { strict: true } : {}),
+          steps,
+          data,
+        };
+      }
+
+      const funnels = await fetchAllPages({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/funnels`,
+        params: { search: strVal(values, "search") },
+        parseItem: (raw) =>
+          isRecord(raw) && typeof raw.id === "string" ? (raw as { id: string }) : null,
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), count: funnels.length, funnels };
+    },
+  },
+
+  performance: {
+    help: COMMAND_HELP.performance!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      chart: { type: "boolean" },
+      type: { type: "string" },
+      metric: { type: "string" },
+      unit: { type: "string" },
+      limit: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const isChart = boolVal(values, "chart");
+      const type = enumVal(
+        values,
+        "type",
+        PERFORMANCE_METRIC_TYPE_SET,
+        PERFORMANCE_METRIC_TYPES,
+      );
+      const metric = enumVal(values, "metric", PERFORMANCE_METRIC_SET, PERFORMANCE_METRICS);
+      if (isChart && type !== undefined) {
+        throw new CliError("Use either --chart or --type, not both.", { code: "INVALID_ARGS" });
+      }
+
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+
+      if (isChart) {
+        const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/performance/chart`,
+          params: { ...rangeQueryParams(range), unit, metric, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "chart",
+          unit,
+          ...(metric ? { metric } : {}),
+          data,
+        };
+      }
+
+      if (type !== undefined) {
+        const limit = intVal(values, "limit", { min: 1, max: 500 });
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/performance/metrics`,
+          params: { ...rangeQueryParams(range), type, metric, limit, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "metrics",
+          type,
+          ...(metric ? { metric } : {}),
+          data,
+        };
+      }
+
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/performance/stats`,
+        params: { ...rangeQueryParams(range), ...extraParams },
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), range, mode: "stats", data };
+    },
+  },
+
+  errors: {
+    help: COMMAND_HELP.errors!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      stats: { type: "boolean" },
+      values: { type: "string" },
+      issue: { type: "string" },
+      events: { type: "boolean" },
+      status: { type: "string" },
+      release: { type: "string" },
+      environment: { type: "string" },
+      browser: { type: "string" },
+      "url-path": { type: "string" },
+      search: { type: "string" },
+      limit: { type: "string" },
+      page: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const isStats = boolVal(values, "stats");
+      const valuesField = enumVal(values, "values", ERROR_VALUE_TYPE_SET, ERROR_VALUE_TYPES);
+      const issueArg = strVal(values, "issue");
+      const isEvents = boolVal(values, "events");
+      const status = enumVal(values, "status", ERROR_STATUS_SET, ERROR_STATUSES);
+
+      if (isStats && (valuesField !== undefined || issueArg !== undefined || isEvents)) {
+        throw new CliError("Do not combine --stats with --values, --issue, or --events.", {
+          code: "INVALID_ARGS",
+        });
+      }
+      if (isEvents && issueArg === undefined) {
+        throw new CliError("--events requires --issue <ISSUE_ID>.", { code: "INVALID_ARGS" });
+      }
+      if (isEvents && valuesField !== undefined) {
+        throw new CliError("Use either --events or --values with --issue, not both.", {
+          code: "INVALID_ARGS",
+        });
+      }
+
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const baseFilters = {
+        startAt: range.startAt,
+        endAt: range.endAt,
+        status,
+        release: strVal(values, "release"),
+        environment: strVal(values, "environment"),
+        browser: strVal(values, "browser"),
+        urlPath: strVal(values, "url-path"),
+      };
+      const search = strVal(values, "search");
+
+      if (isStats) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/errors/stats`,
+          params: { ...baseFilters, search, ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), range, mode: "stats", data };
+      }
+
+      if (issueArg !== undefined) {
+        const issueSeg = validatePathSegment(issueArg, "--issue");
+        const issueId = issueArg.trim();
+
+        if (valuesField !== undefined) {
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/errors/${issueSeg}/values`,
+            params: { ...baseFilters, type: valuesField, value: search, ...extraParams },
+            timeoutMs,
+          });
+          return {
+            site: toSiteSummary(site!),
+            issueId,
+            range,
+            mode: "issue-values",
+            type: valuesField,
+            data,
+          };
+        }
+
+        if (isEvents) {
+          const limit = intVal(values, "limit", { min: 1, max: 100 }) ?? 25;
+          const page = intVal(values, "page", { min: 1 }) ?? 1;
+          const data = await apiGet({
+            baseUrl: creds!.url,
+            apiKey: creds!.key,
+            path: `/api/websites/${site!.id}/errors/${issueSeg}/events`,
+            params: { ...baseFilters, search, page, pageSize: limit, ...extraParams },
+            timeoutMs,
+          });
+          return { site: toSiteSummary(site!), issueId, range, mode: "issue-events", data };
+        }
+
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/errors/${issueSeg}`,
+          params: { ...baseFilters, search, ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), issueId, range, mode: "issue-detail", issue: data };
+      }
+
+      if (valuesField !== undefined) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/errors/values`,
+          params: { ...baseFilters, type: valuesField, value: search, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "values",
+          type: valuesField,
+          data,
+        };
+      }
+
+      const limit = intVal(values, "limit", { min: 1, max: 100 }) ?? 25;
+      const page = intVal(values, "page", { min: 1 }) ?? 1;
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/errors`,
+        params: { ...baseFilters, search, page, pageSize: limit, ...extraParams },
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), range, mode: "list", data };
+    },
+  },
+
+  revenue: {
+    help: COMMAND_HELP.revenue!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      currency: { type: "string" },
+      chart: { type: "boolean" },
+      type: { type: "string" },
+      sessions: { type: "boolean" },
+      unit: { type: "string" },
+      compare: { type: "string" },
+      limit: { type: "string" },
+      page: { type: "string" },
+      search: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const currency = strVal(values, "currency")?.trim().toUpperCase();
+      if (!currency) {
+        throw new CliError(
+          "--currency <CODE> is required for 'revenue' (for example --currency USD or --currency EUR).",
+          { code: "MISSING_ARG" },
+        );
+      }
+
+      const isChart = boolVal(values, "chart");
+      const type = enumVal(values, "type", REVENUE_METRIC_TYPE_SET, REVENUE_METRIC_TYPES);
+      const isSessions = boolVal(values, "sessions");
+      const subModes = [isChart, type !== undefined, isSessions].filter(Boolean).length;
+      if (subModes > 1) {
+        throw new CliError("Combine at most one of --chart, --type, or --sessions.", {
+          code: "INVALID_ARGS",
+        });
+      }
+
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+
+      if (isChart) {
+        const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/revenue/chart`,
+          params: { ...rangeQueryParams(range), currency, unit, ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), range, currency, mode: "chart", unit, data };
+      }
+
+      if (type !== undefined) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/revenue/metrics`,
+          params: { ...rangeQueryParams(range), currency, type, ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), range, currency, mode: "metrics", type, data };
+      }
+
+      if (isSessions) {
+        const limit = intVal(values, "limit", { min: 1 }) ?? 20;
+        const page = intVal(values, "page", { min: 1 }) ?? 1;
+        const search = strVal(values, "search");
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/revenue/sessions`,
+          params: {
+            ...rangeQueryParams(range),
+            currency,
+            page,
+            pageSize: limit,
+            search,
+            ...extraParams,
+          },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), range, currency, mode: "sessions", data };
+      }
+
+      const compare = compareFromValues(values) ?? "prev";
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/revenue/stats`,
+        params: { ...rangeQueryParams(range), currency, compare, ...extraParams },
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), range, currency, compare, mode: "stats", data };
+    },
+  },
+
+  "event-data": {
+    help: COMMAND_HELP["event-data"]!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      id: { type: "string" },
+      stats: { type: "boolean" },
+      properties: { type: "boolean" },
+      fields: { type: "boolean" },
+      events: { type: "boolean" },
+      values: { type: "boolean" },
+      property: { type: "string" },
+      event: { type: "string" },
+      limit: { type: "string" },
+      page: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const idArg = strVal(values, "id");
+      const isStats = boolVal(values, "stats");
+      const isProperties = boolVal(values, "properties");
+      const isFields = boolVal(values, "fields");
+      const isEvents = boolVal(values, "events");
+      const isValues = boolVal(values, "values");
+
+      const modes = [
+        idArg !== undefined,
+        isStats,
+        isProperties,
+        isFields,
+        isEvents,
+        isValues,
+      ].filter(Boolean).length;
+      if (modes > 1) {
+        throw new CliError(
+          "Combine at most one of --id, --stats, --properties, --fields, --events, or --values.",
+          { code: "INVALID_ARGS" },
+        );
+      }
+
+      if (idArg !== undefined) {
+        const seg = validatePathSegment(idArg, "--id");
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/event-data/${seg}`,
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          eventId: idArg.trim(),
+          mode: "detail",
+          data,
+        };
+      }
+
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const eventName = strVal(values, "event")?.trim() || undefined;
+      const propertyName = strVal(values, "property")?.trim() || undefined;
+      const rangeParams = { startAt: range.startAt, endAt: range.endAt };
+
+      if (isValues) {
+        if (!propertyName) {
+          throw new CliError("--property <NAME> is required with --values.", {
+            code: "MISSING_ARG",
+          });
+        }
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/event-data/values`,
+          params: { ...rangeParams, propertyName, eventName, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "values",
+          property: propertyName,
+          ...(eventName ? { event: eventName } : {}),
+          data,
+        };
+      }
+
+      if (isFields) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/event-data/fields`,
+          params: { ...rangeParams, eventName, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "fields",
+          ...(eventName ? { event: eventName } : {}),
+          data,
+        };
+      }
+
+      if (isEvents) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/event-data/events`,
+          params: { ...rangeParams, event: eventName, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "events",
+          ...(eventName ? { event: eventName } : {}),
+          data,
+        };
+      }
+
+      if (isProperties) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/event-data/properties`,
+          params: { ...rangeParams, ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), range, mode: "properties", data };
+      }
+
+      if (isStats) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/event-data/stats`,
+          params: { ...rangeParams, ...extraParams },
+          timeoutMs,
+        });
+        return { site: toSiteSummary(site!), range, mode: "stats", data };
+      }
+
+      const limit = intVal(values, "limit", { min: 1 }) ?? 20;
+      const page = intVal(values, "page", { min: 1 }) ?? 1;
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/event-data`,
+        params: { ...rangeParams, page, pageSize: limit, ...extraParams },
+        timeoutMs,
+      });
+      return { site: toSiteSummary(site!), range, mode: "list", data };
+    },
+  },
+
+  "session-data": {
+    help: COMMAND_HELP["session-data"]!,
+    options: {
+      ...SITE_OPTION,
+      ...RANGE_OPTIONS,
+      ...PARAM_OPTIONS,
+      properties: { type: "boolean" },
+      values: { type: "boolean" },
+      stats: { type: "boolean" },
+      property: { type: "string" },
+    },
+    requiresAuth: true,
+    requiresSite: true,
+    async run({ values, creds, site, timeoutMs }) {
+      const isProperties = boolVal(values, "properties");
+      const isValues = boolVal(values, "values");
+      const isStats = boolVal(values, "stats");
+      const modes = [isProperties, isValues, isStats].filter(Boolean).length;
+      if (modes > 1) {
+        throw new CliError("Combine at most one of --properties, --values, or --stats.", {
+          code: "INVALID_ARGS",
+        });
+      }
+
+      const propertyName = strVal(values, "property")?.trim() || undefined;
+      const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
+      const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const rangeParams = { startAt: range.startAt, endAt: range.endAt };
+
+      if (isStats) {
+        if (!propertyName) {
+          throw new CliError("--property <NAME> is required with --stats.", {
+            code: "MISSING_ARG",
+          });
+        }
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/session-data/stats`,
+          params: { ...rangeQueryParams(range), propertyName, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "stats",
+          property: propertyName,
+          data,
+        };
+      }
+
+      if (isValues) {
+        const data = await apiGet({
+          baseUrl: creds!.url,
+          apiKey: creds!.key,
+          path: `/api/websites/${site!.id}/session-data/values`,
+          params: { ...rangeParams, propertyName, ...extraParams },
+          timeoutMs,
+        });
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "values",
+          ...(propertyName ? { property: propertyName } : {}),
+          data,
+        };
+      }
+
+      const data = await apiGet({
+        baseUrl: creds!.url,
+        apiKey: creds!.key,
+        path: `/api/websites/${site!.id}/session-data/properties`,
+        params: { ...rangeParams, propertyName, ...extraParams },
+        timeoutMs,
+      });
+      return {
+        site: toSiteSummary(site!),
+        range,
+        mode: "properties",
+        ...(propertyName ? { property: propertyName } : {}),
+        data,
+      };
     },
   },
 
@@ -1299,7 +2768,12 @@ const COMMANDS: Record<string, CommandDef> = {
 
       let range: ResolvedDateRange | undefined;
       if (hasRangeArg) {
-        range = rangeFromValues(values, creds!.timezone);
+        range = await resolveCommandRange({
+          values,
+          creds: creds!,
+          site: resolvedSite,
+          timeoutMs,
+        });
         Object.assign(params, rangeQueryParams(range));
       } else if (strVal(values, "timezone") !== undefined) {
         params.timezone = validateTimezoneName(strVal(values, "timezone")!);

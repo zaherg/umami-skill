@@ -5,12 +5,18 @@ import { join, resolve } from "node:path";
 import pkg from "../package.json";
 import { extractActiveCount, normalizeStats, validateApiPath } from "../src/client.ts";
 import {
+  isUmamiCloudUrl,
   redactSecret,
   sanitizeOutputValue,
   validateApiKey,
   validateBaseUrl,
 } from "../src/config.ts";
-import { parseTimestamp, resolveDateRange, resolveTimeUnit } from "../src/dates.ts";
+import {
+  parseTimestamp,
+  resolveDateRange,
+  resolveTimeUnit,
+  resolveTimeUnitInfo,
+} from "../src/dates.ts";
 
 const BUNDLE_PATH = resolve(import.meta.dir, "..", "skills", "umami", "bin", "umami.mjs");
 const TEST_API_KEY = "umami_test_secret_token_1234567890abcdef";
@@ -83,8 +89,19 @@ describe("validation and security helpers", () => {
     expect(validateBaseUrl("http://127.0.0.1:3000")).toBe("http://127.0.0.1:3000");
     expect(validateBaseUrl("http://192.168.1.50:3000")).toBe("http://192.168.1.50:3000");
     expect(validateBaseUrl("http://umami:3000")).toBe("http://umami:3000");
+    expect(validateBaseUrl("https://api.umami.is")).toBe("https://api.umami.is/v1");
+    expect(validateBaseUrl("https://api.umami.is/v1/")).toBe("https://api.umami.is/v1");
+    expect(validateBaseUrl("https://api.umami.is/v1/eu/")).toBe("https://api.umami.is/v1/eu");
+    expect(validateBaseUrl("https://api.umami.is/v1/us")).toBe("https://api.umami.is/v1/us");
+    expect(validateBaseUrl("https://cloud.umami.is/")).toBe("https://api.umami.is/v1");
+    expect(isUmamiCloudUrl("https://api.umami.is/v1")).toBe(true);
+    expect(isUmamiCloudUrl("https://api.umami.is/v1/eu")).toBe(true);
+    expect(isUmamiCloudUrl("https://analytics.example.com")).toBe(false);
 
     expect(() => validateBaseUrl("http://analytics.example.com")).toThrow(/cleartext http/i);
+    expect(() => validateBaseUrl("http://api.umami.is/v1")).toThrow(/cleartext http/i);
+    expect(() => validateBaseUrl("https://api.umami.is/v2")).toThrow(/v1/i);
+    expect(() => validateBaseUrl("https://api.umami.is/api")).toThrow(/v1/i);
     expect(() => validateBaseUrl("https://user:pass@analytics.example.com")).toThrow(
       /credentials/i,
     );
@@ -102,6 +119,8 @@ describe("validation and security helpers", () => {
 
   test("validateApiPath rejects traversal, queries, non-/api, and blocked auth/admin paths", () => {
     expect(validateApiPath("/api/websites")).toBe("/api/websites");
+    expect(validateApiPath("/v1/websites")).toBe("/api/websites");
+    expect(validateApiPath("/v1/eu/websites")).toBe("/api/websites");
     expect(validateApiPath(`/api/websites/${SITE_A_ID}/retention`)).toBe(
       `/api/websites/${SITE_A_ID}/retention`,
     );
@@ -110,7 +129,10 @@ describe("validation and security helpers", () => {
     expect(() => validateApiPath("/api/websites?foo=1")).toThrow(/query/i);
     expect(() => validateApiPath("/api/websites/../admin/users")).toThrow(/traversal/i);
     expect(() => validateApiPath("/api/websites/%2e%2e/admin/users")).toThrow(/traversal/i);
+    expect(() => validateApiPath("/v1/%2e%2e/admin/users")).toThrow(/traversal/i);
     expect(() => validateApiPath("/api/auth/login")).toThrow(/blocked/i);
+    expect(() => validateApiPath("/v1/users")).toThrow(/blocked/i);
+    expect(() => validateApiPath("/v1/eu/me/password")).toThrow(/blocked/i);
     expect(() => validateApiPath("/api/me/api-keys")).toThrow(/blocked/i);
     expect(() => validateApiPath("/api/admin/users")).toThrow(/blocked/i);
     expect(() => validateApiPath("/api/2fa/status")).toThrow(/blocked/i);
@@ -248,14 +270,25 @@ describe("date range and timezone math", () => {
     ).toThrow(/Invalid calendar date/i);
   });
 
-  test("auto-selects appropriate time units from duration", () => {
+  test("enforces Umami 60-minute unit ceiling and promotes out-of-bounds explicit units", () => {
     const base = 1_700_000_000_000;
     expect(resolveTimeUnit(base, base + 30 * 60_000)).toBe("minute");
+    expect(resolveTimeUnit(base, base + 60 * 60_000)).toBe("minute");
+    // 61 minutes exceeds Umami's 60-minute ceiling and must auto-select hour, not minute
+    expect(resolveTimeUnit(base, base + 61 * 60_000)).toBe("hour");
     expect(resolveTimeUnit(base, base + 24 * 3_600_000)).toBe("hour");
     expect(resolveTimeUnit(base, base + 30 * 86_400_000)).toBe("day");
     expect(resolveTimeUnit(base, base + 365 * 86_400_000)).toBe("month");
     expect(resolveTimeUnit(base, base + 900 * 86_400_000)).toBe("year");
-    expect(resolveTimeUnit(base, base + 30 * 86_400_000, "hour")).toBe("hour");
+    expect(resolveTimeUnitInfo(base, base + 30 * 86_400_000, "hour")).toEqual({ unit: "hour" });
+    expect(resolveTimeUnitInfo(base, base + 31 * 86_400_000, "hour")).toEqual({
+      unit: "day",
+      requestedUnit: "hour",
+    });
+    expect(resolveTimeUnitInfo(base, base + 90 * 60_000, "minute")).toEqual({
+      unit: "hour",
+      requestedUnit: "minute",
+    });
   });
 });
 
@@ -268,6 +301,7 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
   let websitesListCalls = 0;
   const seenMethods = new Set<string>();
   const lastQueries: Record<string, string> = {};
+  const lastAuthHeaders: Record<string, string | null> = {};
 
   beforeAll(() => {
     tempRoot = mkdtempSync(join(tmpdir(), "umami-cli-test-"));
@@ -277,8 +311,23 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
       hostname: "127.0.0.1",
       fetch(req: Request) {
         seenMethods.add(req.method);
-        const u = new URL(req.url);
-        lastQueries[u.pathname] = u.search;
+        const rawUrl = new URL(req.url);
+        lastQueries[rawUrl.pathname] = rawUrl.search;
+        lastAuthHeaders[rawUrl.pathname] = req.headers.get("authorization");
+
+        // Simulate Umami Cloud gateway (/v1, /v1/us, /v1/eu): requires API key on ALL routes,
+        // including /v1/heartbeat (returns 400 when missing), and maps /v1[/us|/eu]/* -> /api/*.
+        let pathname = rawUrl.pathname;
+        if (pathname.startsWith("/v1/")) {
+          if (!req.headers.get("authorization")) {
+            return Response.json(
+              { error: { message: "No API key specified.", code: "bad-request", status: 400 } },
+              { status: 400 },
+            );
+          }
+          pathname = pathname.replace(/^\/v1(?:\/(?:us|eu))?(?=\/)/, "/api");
+        }
+        const u = { pathname, search: rawUrl.search, searchParams: rawUrl.searchParams };
 
         if (u.pathname === "/api/heartbeat") {
           return Response.json({ ok: true });
@@ -1368,6 +1417,62 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     const traversalId = await runCli(["links", "--id", "../admin"], { env });
     expect(traversalId.exitCode).toBe(1);
     expect(JSON.parse(traversalId.stderr).error.code).toBe("INVALID_ARGS");
+
+    expect([...seenMethods]).toEqual(["GET"]);
+  });
+
+  test("supports Umami Cloud /v1 and /v1/eu endpoints, unit promotion metadata, realtime UTC, and safe heartbeat --url scoping", async () => {
+    const cloudEuEnv = {
+      UMAMI_URL: `${baseUrl}/v1/eu`,
+      UMAMI_KEY: TEST_API_KEY,
+      UMAMI_TIMEZONE: "Europe/Istanbul",
+      UMAMI_CONFIG_PATH: join(tempRoot, "cloud-unused"),
+    };
+
+    // Cloud config test & heartbeat pass UMAMI_KEY to /v1/eu/heartbeat so Cloud's gateway succeeds
+    const testRun = await runCli(["config", "test"], { env: cloudEuEnv });
+    expect(testRun.exitCode).toBe(0);
+    expect(JSON.parse(testRun.stdout).heartbeat.ok).toBe(true);
+    expect(lastAuthHeaders["/v1/eu/heartbeat"]).toBe(`Bearer ${TEST_API_KEY}`);
+
+    const hbRun = await runCli(["heartbeat"], { env: cloudEuEnv });
+    expect(hbRun.exitCode).toBe(0);
+    expect(JSON.parse(hbRun.stdout).ok).toBe(true);
+
+    // Passing --url to a different endpoint must NOT leak configured UMAMI_KEY
+    const hbOverride = await runCli(["heartbeat", "--url", baseUrl], { env: cloudEuEnv });
+    expect(hbOverride.exitCode).toBe(0);
+    expect(lastAuthHeaders["/api/heartbeat"]).toBeNull();
+
+    // Cloud analytics & raw /v1 paths map cleanly to /v1/eu/* without double-prefixing
+    const cloudStats = await runCli(["stats", "--site", "blog.example.com", "--period", "7day"], {
+      env: cloudEuEnv,
+    });
+    expect(cloudStats.exitCode).toBe(0);
+    expect(lastQueries[`/v1/eu/websites/${SITE_A_ID}/stats`]).toBeDefined();
+
+    const cloudRaw = await runCli(
+      ["raw", "/v1/websites/{websiteId}/retention", "--site", SITE_A_ID, "--period", "30d"],
+      { env: cloudEuEnv },
+    );
+    expect(cloudRaw.exitCode).toBe(0);
+    expect(lastQueries[`/v1/eu/websites/${SITE_A_ID}/retention`]).toBeDefined();
+
+    // Out-of-bounds --unit hour over 90d promotes to day and exposes requestedUnit
+    const promotedPv = await runCli(
+      ["pageviews", "--site", SITE_A_ID, "--period", "90d", "--unit", "hour"],
+      { env: cloudEuEnv },
+    );
+    expect(promotedPv.exitCode).toBe(0);
+    const pvJson = JSON.parse(promotedPv.stdout);
+    expect(pvJson.unit).toBe("day");
+    expect(pvJson.requestedUnit).toBe("hour");
+
+    // realtime reports UTC rather than labeling UTC buckets with UMAMI_TIMEZONE
+    const rt = await runCli(["realtime", "--site", SITE_A_ID], { env: cloudEuEnv });
+    expect(rt.exitCode).toBe(0);
+    expect(JSON.parse(rt.stdout).timezone).toBe("UTC");
+    expect(lastQueries[`/v1/eu/realtime/${SITE_A_ID}`]).toBe("");
 
     expect([...seenMethods]).toEqual(["GET"]);
   });

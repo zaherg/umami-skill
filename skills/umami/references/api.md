@@ -1,24 +1,26 @@
-# Self-Hosted Umami v3 Read-Only API Reference
+# Umami v3 Read-Only API Reference (Self-Hosted & Cloud)
 
-This reference covers filter operators, custom property filter encoding, and read-only `GET` endpoints beyond the dedicated CLI subcommands for use with `node <skill-dir>/bin/umami.mjs raw`.
+This reference covers base URLs, filter operators, custom property filter encoding, and read-only `GET` endpoints beyond the dedicated CLI subcommands for use with `node <skill-dir>/bin/umami.mjs raw`.
 
 Run `node <skill-dir>/bin/umami.mjs raw --help` before calling custom endpoints.
 
 ## Table of Contents
 
-- [Authentication and Guardrails](#authentication-and-guardrails)
+- [Authentication, Base URLs, and Guardrails](#authentication-base-urls-and-guardrails)
 - [Filter Parameters, Operators, and Property Filters](#filter-parameters-operators-and-property-filters)
 - [Additional Website Analytics Endpoints (`raw`)](#additional-website-analytics-endpoints-raw)
 - [Event Data Pivot and Session Data Series (`raw`)](#event-data-pivot-and-session-data-series-raw)
 - [Replays, Exports, Shares, and Workspace Charts (`raw`)](#replays-exports-shares-and-workspace-charts-raw)
 - [Example `raw` Commands](#example-raw-commands)
 
-## Authentication and Guardrails
+## Authentication, Base URLs, and Guardrails
 
-- Self-hosted Umami v3 API keys (prefixed with `umami_`) and session tokens are sent in `Authorization: Bearer <UMAMI_KEY>`.
-- Umami blocks API keys from `/api/auth`, `/api/me/password`, `/api/me/api-keys`, `/api/2fa`, `/api/users`, and `/api/admin`; the CLI enforces the same blocklist client-side.
-- `GET /api/heartbeat` checks server health without authentication (`{ "ok": true }`).
-- `GET /api/me` returns the authenticated user and auth type (the CLI automatically redacts any echoed `token`).
+- Both self-hosted Umami v3 API keys (`umami_...`, or session JWTs) and Umami Cloud API keys (`api_...`, Pro plan and above) authenticate via `Authorization: Bearer <UMAMI_KEY>`.
+- Self-hosted requests target `<UMAMI_URL>/api/...`; Umami Cloud requests target `https://api.umami.is/v1/...` (or regional `https://api.umami.is/v1/us/...` and `https://api.umami.is/v1/eu/...`). On Umami Cloud, `raw` accepts either `/api/...` or `/v1/...` paths and maps them automatically without double-prefixing.
+- Umami Cloud enforces 50 API calls per 15 seconds per API key without returning rate-limit headers, and requires `UMAMI_KEY` on all `/v1/*` requests (returning HTTP 400 when omitted).
+- Umami blocks API keys from `/api/auth`, `/api/me/password`, `/api/me/api-keys`, `/api/2fa`, `/api/users`, and `/api/admin`; the CLI enforces the same blocklist client-side across both `/api/*` and `/v1/*`.
+- `GET /api/heartbeat` checks availability (`{ "ok": true }`).
+- `GET /api/me` returns the authenticated user and auth type (the CLI automatically redacts `token`, `authKey`, and team `accessCode` fields).
 
 ## Filter Parameters, Operators, and Property Filters
 

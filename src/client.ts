@@ -1,5 +1,11 @@
 import pkg from "../package.json";
-import { CliError, EXIT_CONFIG, redactSecret, sanitizeOutputValue } from "./config.ts";
+import {
+  CliError,
+  EXIT_CONFIG,
+  isUmamiCloudUrl,
+  redactSecret,
+  sanitizeOutputValue,
+} from "./config.ts";
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
 const USER_AGENT = `umami-analytics-cli/${pkg.version}`;
@@ -123,8 +129,10 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function validateApiPath(rawPath: string): string {
   const path = rawPath.trim();
-  if (!path.startsWith("/api/")) {
-    throw new CliError("API path must start with '/api/'.", { code: "INVALID_PATH" });
+  if (!path.startsWith("/api/") && !path.startsWith("/v1/")) {
+    throw new CliError("API path must start with '/api/' (or '/v1/' for Umami Cloud).", {
+      code: "INVALID_PATH",
+    });
   }
   if (path.includes("?") || path.includes("#") || path.includes("\\")) {
     throw new CliError(
@@ -146,15 +154,22 @@ export function validateApiPath(rawPath: string): string {
       code: "INVALID_PATH",
     });
   }
+  const canonicalNormalized = normalized.replace(/^\/v1(?:\/(?:us|eu))?(?=\/)/, "/api");
   for (const blocked of BLOCKED_API_PREFIXES) {
-    if (normalized === blocked || normalized.startsWith(`${blocked}/`)) {
+    if (canonicalNormalized === blocked || canonicalNormalized.startsWith(`${blocked}/`)) {
       throw new CliError(
         `Path '${path}' is blocked because Umami API keys cannot access account, auth, or admin routes.`,
         { code: "BLOCKED_PATH" },
       );
     }
   }
-  return path;
+  const canonicalPath = path.replace(/^\/v1(?:\/(?:us|eu))?(?=\/)/i, "/api");
+  if (!canonicalPath.startsWith("/api/") || canonicalPath === "/api/") {
+    throw new CliError("API path must include a resource segment after '/api/' or '/v1/'.", {
+      code: "INVALID_PATH",
+    });
+  }
+  return canonicalPath;
 }
 
 function safeErrorDetail(body: string, apiKey?: string): string {
@@ -198,6 +213,8 @@ export async function apiGet(options: {
 }): Promise<unknown> {
   const { baseUrl, apiKey, path, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
   const cleanPath = validateApiPath(path);
+  const cloudMode = isUmamiCloudUrl(baseUrl);
+  const wirePath = cloudMode ? cleanPath.slice(4) : cleanPath;
 
   const search = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -207,7 +224,7 @@ export async function apiGet(options: {
     search.set(k, String(v));
   }
   const qs = search.toString();
-  const url = `${baseUrl}${cleanPath}${qs ? `?${qs}` : ""}`;
+  const url = `${baseUrl}${wirePath}${qs ? `?${qs}` : ""}`;
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -261,13 +278,16 @@ export async function apiGet(options: {
     const detail = safeErrorDetail(bodyText, apiKey);
     let hint = "";
     if (response.status === 401) {
-      hint = " Verify UMAMI_KEY is a valid API key for this self-hosted instance.";
+      hint = " Verify UMAMI_KEY is a valid API key for this Umami instance.";
     } else if (response.status === 403) {
       hint = " This API key or account does not have permission to read the requested resource.";
     } else if (response.status === 404) {
       hint = " Verify the website ID, endpoint path, and Umami version.";
     } else if (response.status === 400) {
-      hint = " Verify the query parameters, metric type, and date range.";
+      hint =
+        cloudMode && !apiKey
+          ? " Umami Cloud requires UMAMI_KEY on all requests, including heartbeat."
+          : " Verify the query parameters, metric type, and date range.";
     }
     throw new ApiError(
       response.status,
@@ -286,7 +306,7 @@ export async function apiGet(options: {
   } catch {
     throw new ApiError(
       null,
-      `Umami returned a non-JSON response from ${cleanPath}. Verify UMAMI_URL points to a self-hosted Umami instance.`,
+      `Umami returned a non-JSON response from ${wirePath}. Verify UMAMI_URL points to an Umami v3 or Umami Cloud endpoint.`,
       "NON_JSON_RESPONSE",
     );
   }

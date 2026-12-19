@@ -1,20 +1,22 @@
 ---
 name: umami
-description: "Queries read-only analytics from self-hosted Umami v3 instances via the bundled umami CLI. Use when asked about website traffic, pageviews, visitors, visits, bounce rate, visit duration, active users, realtime activity, top pages, referrers, countries, browsers, devices, UTM campaigns, custom events and properties, visitor sessions, retention, multi-dimension breakdowns, funnels, goals, conversions, user journeys, attribution, Web Vitals performance, client JS errors, revenue, tracked short links, tracking pixels, boards, teams, or date-range reports. Not for Umami Cloud (api.umami.is)."
+description: "Queries read-only analytics from self-hosted Umami v3 instances and Umami Cloud via the bundled umami CLI. Use when asked about website traffic, pageviews, visitors, visits, bounce rate, visit duration, active users, realtime activity, top pages, referrers, countries, browsers, devices, UTM campaigns, custom events and properties, visitor sessions, retention, multi-dimension breakdowns, funnels, goals, conversions, user journeys, attribution, Web Vitals performance, client JS errors, revenue, tracked short links, tracking pixels, boards, teams, or date-range reports."
 ---
 
-# Umami Self-Hosted Analytics
+# Umami Analytics (Self-Hosted & Cloud)
 
-Query read-only analytics from any self-hosted Umami v3 instance (`/api/*`) using the bundled zero-dependency CLI at `<skill-dir>/bin/umami.mjs`, where `<skill-dir>` is the directory containing this `SKILL.md`. Does not support Umami Cloud (`https://api.umami.is/v1`).
+Query read-only analytics from any self-hosted Umami v3 instance (`/api/*`) or Umami Cloud (`https://api.umami.is/v1`, including `/v1/us` and `/v1/eu`) using the bundled zero-dependency CLI at `<skill-dir>/bin/umami.mjs`, where `<skill-dir>` is the directory containing this `SKILL.md`.
 
 ## Critical Rules and Gotchas
 
 - Never inspect or read `<skill-dir>/bin/umami.mjs` or any source files; discover flags, valid dimension enums, filters, and JSON schemas via `node <skill-dir>/bin/umami.mjs <command> --help`.
 - Substitute the absolute path to `<skill-dir>/bin/umami.mjs` in every command so calls succeed from any working directory. Require Node.js 20+ or Bun (`bun <skill-dir>/bin/umami.mjs` works when `node` is absent).
-- Match Umami web dashboard numbers by passing calendar periods (`24hour`, `today`, `yesterday`, `7day`, `30day`, `90day`, `0week`, `0month`, `6month`, `12month`, `0year`); `24h`, `7d`, `30d`, and `90d` are rolling windows from `now`, and `all` queries the target's full recorded history.
+- Match Umami web dashboard numbers by passing calendar periods (`24hour`, `today`, `yesterday`, `7day`, `30day`, `90day`, `0week`, `0month`, `6month`, `12month`, `0year`); `24h`, `7d`, `30d`, and `90d` are rolling windows from `now`, and `all` queries the target's full recorded history. Every `--period` compiles locally to `startAt` and `endAt` (Unix ms) so all routes work identically across v3.0-v3.5+ and Umami Cloud.
+- Check the returned `unit` (and `requestedUnit` when present) on time-series commands: Umami caps `minute` at 60 minutes, `hour` at 30 days, and `day` at 7 calendar months, promoting finer units on longer windows. `realtime` timestamps are always UTC.
 - Distinguish metric counts on `metrics`: without `--expanded`, `y` counts views or events for page and event dimensions (`path`, `fullPath`, `entry`, `exit`, `referrer`, `domain`, `title`, `query`, `hostname`, `tag`, `event`, `utm*`) and unique visitors for visitor and channel dimensions (`country`, `region`, `city`, `browser`, `os`, `device`, `screen`, `language`, `distinctId`, `channel`). Pass `--expanded` when both pageviews and visitors are needed per row.
 - Query click or impression analytics for tracked short links and pixels by listing them with `links` or `pixels` (which merge personal and team items) and passing the link or pixel UUID, slug, or name to `--site` on `stats`, `pageviews`, `metrics`, `events`, or `sessions`.
 - Repeat `--param KEY=VALUE` for multi-condition filters; the CLI auto-numbers duplicate filter columns (`path`, `path1`, ...) and combines them with `--param match=all` (default) or `--param match=any`.
+- Pace batch runs on Umami Cloud: Cloud enforces 50 API calls per 15 seconds per API key with no rate-limit headers.
 
 ## Workflow
 
@@ -28,7 +30,10 @@ node <skill-dir>/bin/umami.mjs config status
 
 The CLI checks environment variables (`UMAMI_URL`, `UMAMI_KEY`, optional `UMAMI_TIMEZONE`) first, then `$HOME/.config/umami/config.json`. `config status` always exits `0` and surfaces any corrupt config file in `fileError`.
 
-When `configured` is `false` (or a command exits with status `2` and code `CONFIG_MISSING`), stop and ask the user for their self-hosted Umami root URL (without trailing `/api`, such as `https://analytics.example.com`) and their Umami API key (created under Settings -> API keys, prefixed with `umami_`). Offer two setup options:
+When `configured` is `false` (or a command exits with status `2` and code `CONFIG_MISSING`), stop and ask the user for:
+
+1. Their Umami URL: either their self-hosted root URL without trailing `/api` (such as `https://analytics.example.com`) or `https://api.umami.is/v1` for Umami Cloud (or regional `https://api.umami.is/v1/us` / `https://api.umami.is/v1/eu`; `https://api.umami.is` and `https://cloud.umami.is` normalize automatically to `https://api.umami.is/v1`).
+2. Their Umami API key (created under Settings -> API keys; prefixed with `umami_` on self-hosted Umami v3 or `api_` on Umami Cloud). Offer two setup options:
 
 1. Save to `$HOME/.config/umami/config.json` (mode `0600`, verified live before saving) by piping via stdin so the key never appears in process arguments:
    ```bash

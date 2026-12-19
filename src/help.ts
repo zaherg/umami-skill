@@ -99,7 +99,7 @@ export const REVENUE_METRIC_TYPES = ["country", "region", "referrer", "channel"]
 export const ERROR_STATUSES = ["unresolved", "resolved", "ignored"] as const;
 export const ERROR_VALUE_TYPES = ["release", "environment", "browser", "urlPath"] as const;
 
-export const ROOT_HELP = `umami v${CLI_VERSION} - Read-only CLI for self-hosted Umami v3 analytics
+export const ROOT_HELP = `umami v${CLI_VERSION} - Read-only CLI for Umami v3 analytics (self-hosted & Cloud)
 
 USAGE
   umami <command> [options]
@@ -107,15 +107,16 @@ USAGE
   umami help [command [subcommand]]
 
 DESCRIPTION
-  Queries a self-hosted Umami v3 instance using its REST API (/api/*) and prints
-  compact JSON to stdout. Strictly read-only (HTTP GET only; never mutates websites,
-  users, or tracking data). Does not support Umami Cloud (https://api.umami.is/v1).
+  Queries a self-hosted Umami v3 instance (/api/*) or Umami Cloud (https://api.umami.is/v1,
+  including regional /v1/us and /v1/eu endpoints) and prints compact JSON to stdout.
+  Strictly read-only (HTTP GET only; never mutates websites, users, or tracking data).
 
 FIRST-TIME SETUP & AUTHENTICATION
   Configuration resolves in this order (highest precedence first):
     1. Environment variables:
-         UMAMI_URL       Base URL of the Umami instance (e.g. https://analytics.example.com)
-         UMAMI_KEY       API key from Umami (Settings -> API keys; e.g. umami_...)
+         UMAMI_URL       Self-hosted base URL (e.g. https://analytics.example.com)
+                         or Umami Cloud URL (https://api.umami.is/v1, /v1/us, or /v1/eu)
+         UMAMI_KEY       API key from Umami (Settings -> API keys; umami_... or api_...)
          UMAMI_TIMEZONE  Optional default IANA timezone (default: local system timezone)
     2. JSON config file at $HOME/.config/umami/config.json (mode 0600).
        Override directory or file path with UMAMI_CONFIG_PATH.
@@ -124,7 +125,7 @@ FIRST-TIME SETUP & AUTHENTICATION
     umami config status
 
   If unconfigured (exit code 2, code "CONFIG_MISSING"), ask the user for:
-    1. Their self-hosted Umami instance URL
+    1. Their Umami URL (self-hosted root URL, or https://api.umami.is/v1 for Umami Cloud)
     2. Their Umami API key
   Then choose one of two options:
     Option A (save to $HOME/.config/umami/config.json with 0600 permissions):
@@ -178,15 +179,24 @@ SITE & ENTITY RESOLUTION (--site)
     - Exact website, link, or pixel name or link/pixel slug (case-insensitive)
   Run "umami websites", "umami links", or "umami pixels" to see available targets.
 
-DATE RANGES & TIMEZONES
+DATE RANGES, PERIODS & TIME UNITS
   Default range: --period 7d.
   Provide EITHER --period OR both --start and --end (never both together).
-  Relative periods (--period):
-    Rolling:   24h, 7d, 30d, 90d
-    Calendar:  today, yesterday, 0day, 24hour, 0week, 7day, 0month, 30day, 90day,
-               0year, 6m, 6month, 12m, 12month, 1y
-    Lifetime:  all (resolves the target's recorded daterange up to now)
-    (Calendar periods match the Umami dashboard's startOf/endOf day/hour/month bounds.)
+  Every --period is resolved client-side to startAt and endAt (Unix ms) so all commands
+  work uniformly across Umami v3.0-v3.5+, Umami Cloud, and report routes:
+    Native Umami v3.5 presets:
+      Rolling:   24h, 7d, 30d
+      Calendar:  today, 0day, 24hour, 0week, 7day, 0month, 30day, 90day, 0year, 6month, 12month
+    CLI convenience aliases:
+      Rolling:   90d
+      Calendar:  yesterday, 6m (=6month), 12m / 1y (=12month)
+      Lifetime:  all (resolves the target's recorded /daterange up to now)
+    (Calendar presets match Umami dashboard bounds; e.g. 7day spans startOfDay(now-7d)..endOfDay(now),
+     and 12month/1y spans startOfMonth(now-12mo)..endOfMonth(now).)
+  Time bucket ceilings (--unit):
+    minute (<= 60 minutes), hour (<= 30 days), day (<= 7 calendar months), month, year.
+    When an explicit --unit exceeds Umami's server ceiling, the CLI promotes it to match
+    Umami's server behavior and records the original value in "requestedUnit".
   Explicit dates (--start / --end):
     - YYYY-MM-DD             Start uses 00:00:00.000, end uses 23:59:59.999 in --timezone
     - YYYY-MM-DDTHH:mm[:ss]  Interpreted in --timezone
@@ -509,22 +519,22 @@ EXAMPLES
 `,
 
   realtime: `USAGE
-  umami realtime --site <SITE> [--timezone <TZ>] [--param KEY=VALUE]... [--timeout <MS>] [--pretty]
+  umami realtime --site <SITE> [--param KEY=VALUE]... [--timeout <MS>] [--pretty]
 
 DESCRIPTION
   Return the live realtime snapshot via GET /api/realtime/:websiteId, including recent
   events, active countries, referrers, URLs, totals, and short-term series (last 30 minutes).
+  Umami always returns realtime series and event timestamps in UTC.
 
 OPTIONS
   --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
-  --timezone <TZ>      IANA timezone
+  --timezone <TZ>      Accepted for compatibility (validated, though Umami returns UTC)
   --param KEY=VALUE    Repeatable Umami filter
   --timeout <MS>       HTTP timeout in milliseconds (default: 30000)
   --pretty             Pretty-print JSON output
 
 EXAMPLES
   umami realtime --site example.com
-  umami realtime --site example.com --timezone Europe/Istanbul
 `,
 
   pageviews: `USAGE
@@ -533,7 +543,9 @@ EXAMPLES
 
 DESCRIPTION
   Return pageviews and sessions as time-bucketed series via GET /api/websites/:websiteId/pageviews.
-  If --unit is omitted, an appropriate granularity is automatically selected from the range length.
+  If --unit is omitted, granularity is auto-selected (minute <= 60m, hour <= 48h, day <= 6mo,
+  month <= 24mo, year > 24mo). If an explicit --unit exceeds Umami's server ceiling (minute > 60m,
+  hour > 30d, day > 7 calendar months), it is promoted and "requestedUnit" is included in output.
 
 OPTIONS
   --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
@@ -1155,12 +1167,12 @@ DESCRIPTION
 
   Security guardrails:
     - Only HTTP GET is ever issued.
-    - <PATH> must start with "/api/", contain no query/fragment/traversal ("..").
+    - <PATH> must start with "/api/" (or "/v1/" on Umami Cloud), contain no query/fragment/traversal ("..").
     - Account/auth/admin routes (/api/auth, /api/me/password, /api/me/api-keys, /api/2fa,
-      /api/users, /api/admin) are blocked, and any leaked secret token is redacted.
+      /api/users, /api/admin) are blocked, and sensitive token fields are redacted.
 
 OPTIONS
-  <PATH>               REQUIRED positional. API path starting with /api/
+  <PATH>               REQUIRED positional. API path starting with /api/ or /v1/
   --site <SITE>        Optional website to substitute into {websiteId} in <PATH>
   --period <PERIOD>    Optional relative period (computes startAt, endAt, timezone)
   --start <VAL>        Optional explicit range start (requires --end)

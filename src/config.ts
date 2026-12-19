@@ -127,6 +127,23 @@ function isLocalOrPrivateHost(hostname: string): boolean {
   return false;
 }
 
+const UMAMI_CLOUD_API_HOST = "api.umami.is";
+const UMAMI_CLOUD_APP_HOST = "cloud.umami.is";
+const UMAMI_CLOUD_V1_PATHS = new Set(["/v1", "/v1/us", "/v1/eu"]);
+
+export function isUmamiCloudUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.hostname.toLowerCase() === UMAMI_CLOUD_API_HOST) {
+      return true;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+    return UMAMI_CLOUD_V1_PATHS.has(cleanPath);
+  } catch {
+    return false;
+  }
+}
+
 export function validateBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
   if (!trimmed) {
@@ -137,7 +154,7 @@ export function validateBaseUrl(rawUrl: string): string {
     parsed = new URL(trimmed);
   } catch {
     throw new CliError(
-      `Invalid Umami URL '${trimmed}'. Expected an http:// or https:// base URL (for example https://analytics.example.com).`,
+      `Invalid Umami URL '${trimmed}'. Expected an http:// or https:// base URL (for example https://analytics.example.com or https://api.umami.is/v1).`,
       { code: "INVALID_URL" },
     );
   }
@@ -156,17 +173,44 @@ export function validateBaseUrl(rawUrl: string): string {
       code: "INVALID_URL",
     });
   }
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  if (cleanPath === "/api" || cleanPath.endsWith("/api")) {
-    throw new CliError(
-      "UMAMI_URL should be the instance root URL without a trailing '/api' path (for example https://analytics.example.com).",
-      { code: "INVALID_URL" },
-    );
-  }
   if (parsed.protocol === "http:" && !isLocalOrPrivateHost(parsed.hostname)) {
     throw new CliError(
       `Refusing cleartext http:// for public host '${parsed.hostname}'. Use https:// so the API key is not transmitted unencrypted.`,
       { code: "INSECURE_URL" },
+    );
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const lowerPath = cleanPath.toLowerCase();
+
+  if (host === UMAMI_CLOUD_APP_HOST) {
+    if (cleanPath === "") {
+      return `https://${UMAMI_CLOUD_API_HOST}/v1`;
+    }
+    throw new CliError(
+      "For Umami Cloud, use https://api.umami.is/v1 (or regional https://api.umami.is/v1/us or https://api.umami.is/v1/eu).",
+      { code: "INVALID_URL" },
+    );
+  }
+
+  if (host === UMAMI_CLOUD_API_HOST) {
+    if (cleanPath === "") {
+      return `https://${UMAMI_CLOUD_API_HOST}/v1`;
+    }
+    if (UMAMI_CLOUD_V1_PATHS.has(lowerPath)) {
+      return `https://${UMAMI_CLOUD_API_HOST}${lowerPath}`;
+    }
+    throw new CliError(
+      "Umami Cloud UMAMI_URL must be https://api.umami.is/v1 (or regional https://api.umami.is/v1/us or https://api.umami.is/v1/eu).",
+      { code: "INVALID_URL" },
+    );
+  }
+
+  if (cleanPath === "/api" || cleanPath.endsWith("/api")) {
+    throw new CliError(
+      "UMAMI_URL should be the instance root URL without a trailing '/api' path (for example https://analytics.example.com).",
+      { code: "INVALID_URL" },
     );
   }
   return trimmed;
@@ -358,7 +402,7 @@ export function requireCredentials(config: ResolvedConfig): {
       );
     }
     throw new CliError(
-      `Missing Umami configuration: ${missing.join(", ")}. Ask the user for their self-hosted Umami URL and API key, then save them to ${config.configRoot} or set UMAMI_URL and UMAMI_KEY in the environment.`,
+      `Missing Umami configuration: ${missing.join(", ")}. Ask the user for their Umami URL (self-hosted instance URL or https://api.umami.is/v1 for Umami Cloud) and API key, then save them to ${config.configRoot} or set UMAMI_URL and UMAMI_KEY in the environment.`,
       {
         code: "CONFIG_MISSING",
         exitCode: EXIT_CONFIG,

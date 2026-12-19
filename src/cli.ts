@@ -37,7 +37,11 @@ import {
   validateTimezoneName,
   type ResolvedConfig,
 } from "./config.ts";
-import { resolveDateRange, resolveTimeUnit, type ResolvedDateRange } from "./dates.ts";
+import {
+  resolveDateRange,
+  resolveTimeUnitInfo,
+  type ResolvedDateRange,
+} from "./dates.ts";
 import {
   BREAKDOWN_DIMENSIONS,
   CLI_VERSION,
@@ -576,6 +580,7 @@ async function verifyConnection(
   try {
     const hb = await apiGet({
       baseUrl,
+      apiKey,
       path: "/api/heartbeat",
       timeoutMs,
     });
@@ -851,13 +856,18 @@ const COMMANDS: Record<string, CommandDef> = {
   heartbeat: {
     help: COMMAND_HELP.heartbeat!,
     options: { url: { type: "string" } },
-    async run({ values, timeoutMs }) {
+    async run({ values, timeoutMs, secretRef }) {
       const urlArg = strVal(values, "url");
+      const cfg = resolveConfig();
       let baseUrl: string;
+      let apiKey: string | undefined;
       if (urlArg) {
         baseUrl = validateBaseUrl(urlArg);
+        // Only send configured UMAMI_KEY when pinging the configured baseUrl, never to an arbitrary --url host.
+        if (cfg.url && cfg.url === baseUrl) {
+          apiKey = cfg.key;
+        }
       } else {
-        const cfg = resolveConfig();
         if (!cfg.url) {
           throw new CliError(
             "No Umami URL configured. Pass --url <URL>, set UMAMI_URL, or configure with 'umami config set'.",
@@ -865,10 +875,12 @@ const COMMANDS: Record<string, CommandDef> = {
           );
         }
         baseUrl = cfg.url;
+        apiKey = cfg.key;
       }
+      secretRef.value = apiKey;
 
       const started = Date.now();
-      const response = await apiGet({ baseUrl, path: "/api/heartbeat", timeoutMs });
+      const response = await apiGet({ baseUrl, apiKey, path: "/api/heartbeat", timeoutMs });
       const latencyMs = Date.now() - started;
       const ok = isRecord(response) ? response.ok !== false : true;
       return { ok, url: baseUrl, latencyMs, response };
@@ -1159,16 +1171,20 @@ const COMMANDS: Record<string, CommandDef> = {
     requiresAuth: true,
     requiresSite: true,
     async run({ values, creds, site, timeoutMs }) {
-      const timezone = validateTimezoneName(strVal(values, "timezone") ?? creds!.timezone);
+      // Umami realtime datasets always return UTC timestamps (timezone shifting removed 2025-11-13).
+      const explicitTz = strVal(values, "timezone");
+      if (explicitTz !== undefined) {
+        validateTimezoneName(explicitTz);
+      }
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
       const data = await apiGet({
         baseUrl: creds!.url,
         apiKey: creds!.key,
         path: `/api/realtime/${site!.id}`,
-        params: { timezone, ...extraParams },
+        params: { ...extraParams },
         timeoutMs,
       });
-      return { site: toSiteSummary(site!), timezone, data };
+      return { site: toSiteSummary(site!), timezone: "UTC", data };
     },
   },
 
@@ -1185,7 +1201,11 @@ const COMMANDS: Record<string, CommandDef> = {
     requiresSite: true,
     async run({ values, creds, site, timeoutMs }) {
       const range = await resolveCommandRange({ values, creds: creds!, site, timeoutMs });
-      const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+      const { unit, requestedUnit } = resolveTimeUnitInfo(
+        range.startAt,
+        range.endAt,
+        strVal(values, "unit"),
+      );
       const compare = compareFromValues(values);
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
       const data = await apiGet({
@@ -1199,6 +1219,7 @@ const COMMANDS: Record<string, CommandDef> = {
         site: toSiteSummary(site!),
         range,
         unit,
+        ...(requestedUnit ? { requestedUnit } : {}),
         ...(compare ? { compare } : {}),
         data,
       };
@@ -1309,7 +1330,11 @@ const COMMANDS: Record<string, CommandDef> = {
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
       if (isSeries) {
-        const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+        const { unit, requestedUnit } = resolveTimeUnitInfo(
+          range.startAt,
+          range.endAt,
+          strVal(values, "unit"),
+        );
         const limit = intVal(values, "limit", { min: 1 });
         const data = await apiGet({
           baseUrl: creds!.url,
@@ -1318,7 +1343,14 @@ const COMMANDS: Record<string, CommandDef> = {
           params: { ...rangeQueryParams(range), unit, limit, ...extraParams },
           timeoutMs,
         });
-        return { site: toSiteSummary(site!), range, mode: "series", unit, data };
+        return {
+          site: toSiteSummary(site!),
+          range,
+          mode: "series",
+          unit,
+          ...(requestedUnit ? { requestedUnit } : {}),
+          data,
+        };
       }
 
       if (isStats) {
@@ -1909,7 +1941,11 @@ const COMMANDS: Record<string, CommandDef> = {
         }
 
         if (isChart) {
-          const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+          const { unit, requestedUnit } = resolveTimeUnitInfo(
+            range.startAt,
+            range.endAt,
+            strVal(values, "unit"),
+          );
           const data = await apiGet({
             baseUrl: creds!.url,
             apiKey: creds!.key,
@@ -1917,7 +1953,15 @@ const COMMANDS: Record<string, CommandDef> = {
             params: { ...rangeQueryParams(range), unit, ...extraParams },
             timeoutMs,
           });
-          return { site: toSiteSummary(site!), goalId, range, mode: "chart", unit, data };
+          return {
+            site: toSiteSummary(site!),
+            goalId,
+            range,
+            mode: "chart",
+            unit,
+            ...(requestedUnit ? { requestedUnit } : {}),
+            data,
+          };
         }
 
         const subRoute = isSummary ? "summary" : "stats";
@@ -2072,7 +2116,11 @@ const COMMANDS: Record<string, CommandDef> = {
         }
 
         if (isChart) {
-          const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+          const { unit, requestedUnit } = resolveTimeUnitInfo(
+            range.startAt,
+            range.endAt,
+            strVal(values, "unit"),
+          );
           const data = await apiGet({
             baseUrl: creds!.url,
             apiKey: creds!.key,
@@ -2080,7 +2128,15 @@ const COMMANDS: Record<string, CommandDef> = {
             params: { ...rangeQueryParams(range), unit, ...extraParams },
             timeoutMs,
           });
-          return { site: toSiteSummary(site!), funnelId, range, mode: "chart", unit, data };
+          return {
+            site: toSiteSummary(site!),
+            funnelId,
+            range,
+            mode: "chart",
+            unit,
+            ...(requestedUnit ? { requestedUnit } : {}),
+            data,
+          };
         }
 
         const subRoute = isTimes ? "times" : "stats";
@@ -2175,7 +2231,11 @@ const COMMANDS: Record<string, CommandDef> = {
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
       if (isChart) {
-        const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+        const { unit, requestedUnit } = resolveTimeUnitInfo(
+          range.startAt,
+          range.endAt,
+          strVal(values, "unit"),
+        );
         const data = await apiGet({
           baseUrl: creds!.url,
           apiKey: creds!.key,
@@ -2188,6 +2248,7 @@ const COMMANDS: Record<string, CommandDef> = {
           range,
           mode: "chart",
           unit,
+          ...(requestedUnit ? { requestedUnit } : {}),
           ...(metric ? { metric } : {}),
           data,
         };
@@ -2405,7 +2466,11 @@ const COMMANDS: Record<string, CommandDef> = {
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
 
       if (isChart) {
-        const unit = resolveTimeUnit(range.startAt, range.endAt, strVal(values, "unit"));
+        const { unit, requestedUnit } = resolveTimeUnitInfo(
+          range.startAt,
+          range.endAt,
+          strVal(values, "unit"),
+        );
         const data = await apiGet({
           baseUrl: creds!.url,
           apiKey: creds!.key,
@@ -2413,7 +2478,15 @@ const COMMANDS: Record<string, CommandDef> = {
           params: { ...rangeQueryParams(range), currency, unit, ...extraParams },
           timeoutMs,
         });
-        return { site: toSiteSummary(site!), range, currency, mode: "chart", unit, data };
+        return {
+          site: toSiteSummary(site!),
+          range,
+          currency,
+          mode: "chart",
+          unit,
+          ...(requestedUnit ? { requestedUnit } : {}),
+          data,
+        };
       }
 
       if (type !== undefined) {
@@ -2729,7 +2802,7 @@ const COMMANDS: Record<string, CommandDef> = {
     async run({ values, positionals, creds, timeoutMs }) {
       if (positionals.length !== 1) {
         throw new CliError(
-          "Expected exactly one positional API path starting with '/api/' (for example: umami raw /api/websites/{websiteId}/retention --site example.com --period 30d).",
+          "Expected exactly one positional API path starting with '/api/' or '/v1/' (for example: umami raw /api/websites/{websiteId}/annotations --site example.com --period 30d).",
           { code: "INVALID_ARGS" },
         );
       }

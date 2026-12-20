@@ -3,7 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import pkg from "../package.json";
-import { extractActiveCount, normalizeStats, validateApiPath } from "../src/client.ts";
+import {
+  extractActiveCount,
+  FILTER_COLUMN_NAMES,
+  normalizeStats,
+  parseExtraParams,
+  validateApiPath,
+} from "../src/client.ts";
 import {
   isUmamiCloudUrl,
   redactSecret,
@@ -136,6 +142,40 @@ describe("validation and security helpers", () => {
     expect(() => validateApiPath("/api/me/api-keys")).toThrow(/blocked/i);
     expect(() => validateApiPath("/api/admin/users")).toThrow(/blocked/i);
     expect(() => validateApiPath("/api/2fa/status")).toThrow(/blocked/i);
+  });
+
+  test("parseExtraParams numbers repeatable filter columns, rejects unsupported entry/exit/domain filters, and leaves raw open", () => {
+    expect(FILTER_COLUMN_NAMES).toHaveLength(21);
+    expect(FILTER_COLUMN_NAMES).not.toContain("entry");
+    expect(FILTER_COLUMN_NAMES).not.toContain("exit");
+    expect(FILTER_COLUMN_NAMES).not.toContain("domain");
+
+    expect(
+      parseExtraParams(["path1=c./a", "path=c./b", "path=dnc./c", "match=all"]),
+    ).toEqual({
+      path1: "c./a",
+      path: "c./b",
+      path2: "dnc./c",
+      match: "all",
+    });
+
+    expect(() => parseExtraParams(["entry=/pricing"])).toThrow(/--param path=/);
+    expect(() => parseExtraParams(["entry1=/pricing"])).toThrow(/--param path=/);
+    expect(() => parseExtraParams(["exit=/checkout"])).toThrow(/--param path=/);
+    expect(() => parseExtraParams(["exit2=/checkout"])).toThrow(/--param path=/);
+    expect(() => parseExtraParams(["domain=google.com"])).toThrow(/--param referrer=/);
+    expect(() => parseExtraParams(["domain1=google.com"])).toThrow(/--param referrer=/);
+
+    expect(
+      parseExtraParams(["domain=example.com", "entry=/pricing", "path=c./a", "path=dnc./b"], {
+        raw: true,
+      }),
+    ).toEqual({
+      domain: "example.com",
+      entry: "/pricing",
+      path: "c./a",
+      path1: "dnc./b",
+    });
   });
 
   test("secret redaction strips only exact keys and Bearer headers without corrupting umami_ analytics data", () => {
@@ -1173,7 +1213,7 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     expect(qs.get("path1")).toBe("dnc./docs/draft");
     expect(qs.get("match")).toBe("all");
 
-    // Non-filter params on raw still override range params instead of suffixing startAt1
+    // Non-filter params on raw still override range params and pass custom keys untouched
     const rawOverride = await runCli(
       [
         "raw",
@@ -1184,6 +1224,8 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
         "7d",
         "--param",
         "startAt=1764547200000",
+        "--param",
+        "domain=example.com",
       ],
       { env },
     );
@@ -1191,6 +1233,14 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     const retQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/retention`]);
     expect(retQs.get("startAt")).toBe("1764547200000");
     expect(retQs.get("startAt1")).toBeNull();
+    expect(retQs.get("domain")).toBe("example.com");
+
+    // Unsupported entry, exit, and domain filters fail fast on analytics commands
+    for (const badFilter of ["entry=/docs", "exit1=/docs", "domain=google.com"]) {
+      const badRes = await runCli(["stats", "--site", SITE_A_ID, "--param", badFilter], { env });
+      expect(badRes.exitCode).toBe(1);
+      expect(JSON.parse(badRes.stderr).error.code).toBe("INVALID_ARGS");
+    }
 
     // --period all resolves exact site startDate from /daterange, and handles null daterange on empty sites
     const allSiteA = await runCli(["stats", "--site", SITE_A_ID, "--period", "all"], { env });

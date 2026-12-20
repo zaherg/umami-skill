@@ -15,6 +15,7 @@ import {
   listWebsites,
   mapWithConcurrency,
   normalizeStats,
+  parseExtraParams,
   parseStrictNumber,
   resolveSite,
   STAT_KEYS,
@@ -48,7 +49,6 @@ import {
   COMMAND_HELP,
   ERROR_STATUSES,
   ERROR_VALUE_TYPES,
-  FILTER_COLUMN_NAMES,
   METRIC_TYPES,
   PERFORMANCE_METRICS,
   PERFORMANCE_METRIC_TYPES,
@@ -90,7 +90,6 @@ interface CommandDef {
 }
 
 const METRIC_TYPE_SET = new Set<string>(METRIC_TYPES);
-const FILTER_COLUMN_SET = new Set<string>(FILTER_COLUMN_NAMES);
 const BREAKDOWN_DIMENSION_SET = new Set<string>(BREAKDOWN_DIMENSIONS);
 const SAVED_BREAKDOWN_FIELD_SET = new Set<string>(SAVED_BREAKDOWN_FIELDS);
 const PERFORMANCE_METRIC_SET = new Set<string>(PERFORMANCE_METRICS);
@@ -232,41 +231,6 @@ function intVal(
 
 function timeoutFromValues(values: ParsedValues): number {
   return intVal(values, "timeout", { min: 100, max: 300_000 }) ?? DEFAULT_TIMEOUT_MS;
-}
-
-function parseExtraParams(items: string[]): Record<string, string> {
-  const params: Record<string, string> = {};
-  const filterCounts: Record<string, number> = {};
-  for (const item of items) {
-    const idx = item.indexOf("=");
-    if (idx <= 0) {
-      throw new CliError(
-        `Invalid --param '${item}'. Expected KEY=VALUE with a non-empty key.`,
-        { code: "INVALID_ARGS" },
-      );
-    }
-    const key = item.slice(0, idx).trim();
-    if (!key) {
-      throw new CliError(`Invalid --param '${item}': key must not be empty.`, {
-        code: "INVALID_ARGS",
-      });
-    }
-    const value = item.slice(idx + 1);
-    if (FILTER_COLUMN_SET.has(key)) {
-      const count = filterCounts[key] ?? 0;
-      filterCounts[key] = count + 1;
-      let targetKey = count === 0 ? key : `${key}${count}`;
-      let suffix = count === 0 ? 1 : count;
-      while (targetKey in params) {
-        targetKey = `${key}${suffix}`;
-        suffix += 1;
-      }
-      params[targetKey] = value;
-    } else {
-      params[key] = value;
-    }
-  }
-  return params;
 }
 
 function validatePathSegment(raw: string, flag: string): string {
@@ -2852,7 +2816,7 @@ const COMMANDS: Record<string, CommandDef> = {
         params.timezone = validateTimezoneName(strVal(values, "timezone")!);
       }
 
-      Object.assign(params, parseExtraParams(multiStrVal(values, "param")));
+      Object.assign(params, parseExtraParams(multiStrVal(values, "param"), { raw: true }));
 
       const data = await apiGet({
         baseUrl: creds!.url,

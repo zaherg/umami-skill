@@ -28,8 +28,11 @@ Passing `--period <PERIOD>` (including `all`) or `--start <VAL> --end <VAL>` (pl
 
 ### Standard Filter Columns
 
-Repeatable via `--param KEY=VALUE`:
-`path`, `entry`, `exit`, `referrer`, `domain`, `title`, `query`, `os`, `browser`, `device`, `country`, `region`, `city`, `tag`, `hostname`, `distinctId`, `language`, `event`, `eventType` (`1`=pageview, `2`=custom event, `3`=link, `4`=pixel, `5`=performance), `utmSource`, `utmMedium`, `utmCampaign`, `utmContent`, `utmTerm`, `segment` (UUID), `cohort` (UUID), `excludeBounce` (`1`), `match` (`all` default, or `any`).
+Repeatable filter columns via `--param KEY=VALUE`:
+`path`, `referrer`, `title`, `query`, `os`, `browser`, `device`, `country`, `region`, `city`, `tag`, `hostname`, `distinctId`, `language`, `event`, `eventType` (`1` is pageview, `2` is custom event, `3` is link, `4` is pixel, `5` is performance), `utmSource`, `utmMedium`, `utmCampaign`, `utmContent`, `utmTerm`.
+
+Additional filter controls via `--param KEY=VALUE`:
+`segment` (UUID), `cohort` (UUID), `excludeBounce` (`1`), `match` (`all` default, or `any`).
 
 Repeating the same filter column across multiple `--param` flags automatically numbers duplicates (`path`, `path1`, `path2`) as Umami v3 requires.
 

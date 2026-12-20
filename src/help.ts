@@ -1,5 +1,8 @@
 import pkg from "../package.json";
+import { FILTER_COLUMN_NAMES } from "./client.ts";
 import { PERIODS, UNITS } from "./dates.ts";
+
+export { FILTER_COLUMN_NAMES };
 
 export const CLI_VERSION: string = pkg.version;
 
@@ -26,34 +29,6 @@ export const METRIC_TYPES = [
   "region",
   "city",
   "distinctId",
-  "utmSource",
-  "utmMedium",
-  "utmCampaign",
-  "utmContent",
-  "utmTerm",
-] as const;
-
-// Repeatable filter columns accepted by Umami getRequestFilters() (auto-suffixed key, key1, key2...)
-export const FILTER_COLUMN_NAMES = [
-  "path",
-  "entry",
-  "exit",
-  "referrer",
-  "domain",
-  "title",
-  "query",
-  "os",
-  "browser",
-  "device",
-  "country",
-  "region",
-  "city",
-  "tag",
-  "hostname",
-  "distinctId",
-  "language",
-  "event",
-  "eventType",
   "utmSource",
   "utmMedium",
   "utmCampaign",

@@ -30,6 +30,32 @@ export const STAT_KEYS = [
   "totaltime",
 ] as const;
 
+export const FILTER_COLUMN_NAMES = [
+  "path",
+  "referrer",
+  "title",
+  "query",
+  "os",
+  "browser",
+  "device",
+  "country",
+  "region",
+  "city",
+  "tag",
+  "hostname",
+  "distinctId",
+  "language",
+  "event",
+  "eventType",
+  "utmSource",
+  "utmMedium",
+  "utmCampaign",
+  "utmContent",
+  "utmTerm",
+] as const;
+
+const FILTER_COLUMN_SET = new Set<string>(FILTER_COLUMN_NAMES);
+
 export type StatKey = (typeof STAT_KEYS)[number];
 export type EntityType = "website" | "link" | "pixel";
 
@@ -125,6 +151,61 @@ export class ApiError extends CliError {
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// Umami omits entry, exit, and domain from filterParams: bare keys are silently stripped by Zod
+// with HTTP 200 unfiltered data, and suffixed keys query raw url_path or referrer_domain SQL.
+export function parseExtraParams(
+  items: string[],
+  options: { raw?: boolean } = {},
+): Record<string, string> {
+  const params: Record<string, string> = {};
+  const filterCounts: Record<string, number> = {};
+  for (const item of items) {
+    const idx = item.indexOf("=");
+    if (idx <= 0) {
+      throw new CliError(
+        `Invalid --param '${item}'. Expected KEY=VALUE with a non-empty key.`,
+        { code: "INVALID_ARGS" },
+      );
+    }
+    const key = item.slice(0, idx).trim();
+    if (!key) {
+      throw new CliError(`Invalid --param '${item}': key must not be empty.`, {
+        code: "INVALID_ARGS",
+      });
+    }
+    if (!options.raw) {
+      const baseKey = key.replace(/\d+$/, "");
+      if (baseKey === "entry" || baseKey === "exit") {
+        throw new CliError(
+          `Unsupported filter '${key}' in --param. Umami does not filter by '${baseKey}'. Use --param path=<PATH> to filter by URL, 'umami metrics --type ${baseKey}' to rank ${baseKey} pages, or 'umami journeys' to anchor flows.`,
+          { code: "INVALID_ARGS" },
+        );
+      }
+      if (baseKey === "domain") {
+        throw new CliError(
+          `Unsupported filter '${key}' in --param. Umami does not filter by 'domain'. Use --param referrer=<DOMAIN> to filter by referrer or 'umami metrics --type domain' to rank grouped referrer domains.`,
+          { code: "INVALID_ARGS" },
+        );
+      }
+    }
+    const value = item.slice(idx + 1);
+    if (FILTER_COLUMN_SET.has(key)) {
+      const count = filterCounts[key] ?? 0;
+      filterCounts[key] = count + 1;
+      let targetKey = count === 0 ? key : `${key}${count}`;
+      let suffix = count === 0 ? 1 : count;
+      while (targetKey in params) {
+        targetKey = `${key}${suffix}`;
+        suffix += 1;
+      }
+      params[targetKey] = value;
+    } else {
+      params[key] = value;
+    }
+  }
+  return params;
 }
 
 export function validateApiPath(rawPath: string): string {

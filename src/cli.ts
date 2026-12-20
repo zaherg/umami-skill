@@ -17,6 +17,7 @@ import {
   normalizeStats,
   parseExtraParams,
   parseStrictNumber,
+  resolveRequestPath,
   resolveSite,
   STAT_KEYS,
   toSiteSummary,
@@ -235,7 +236,12 @@ function timeoutFromValues(values: ParsedValues): number {
 
 function validatePathSegment(raw: string, flag: string): string {
   const trimmed = raw.trim();
-  if (!trimmed || /[/?#\\\s]/.test(trimmed) || trimmed === "." || trimmed === "..") {
+  if (
+    !trimmed ||
+    /[/?#\\\s\x00-\x1f\x7f]/.test(trimmed) ||
+    trimmed === "." ||
+    trimmed === ".."
+  ) {
     throw new CliError(`Invalid ${flag} '${raw}'.`, { code: "INVALID_ARGS" });
   }
   return encodeURIComponent(trimmed);
@@ -1135,20 +1141,26 @@ const COMMANDS: Record<string, CommandDef> = {
     requiresAuth: true,
     requiresSite: true,
     async run({ values, creds, site, timeoutMs }) {
-      // Umami realtime datasets always return UTC timestamps (timezone shifting removed 2025-11-13).
       const explicitTz = strVal(values, "timezone");
-      if (explicitTz !== undefined) {
-        validateTimezoneName(explicitTz);
-      }
+      const validatedFlagTz =
+        explicitTz !== undefined ? validateTimezoneName(explicitTz) : undefined;
       const extraParams = parseExtraParams(multiStrVal(values, "param"));
+      const validatedParamTz =
+        extraParams.timezone !== undefined
+          ? validateTimezoneName(String(extraParams.timezone))
+          : undefined;
+      const requestedTz = validatedParamTz ?? validatedFlagTz;
       const data = await apiGet({
         baseUrl: creds!.url,
         apiKey: creds!.key,
         path: `/api/realtime/${site!.id}`,
-        params: { ...extraParams },
+        params: {
+          ...extraParams,
+          ...(requestedTz !== undefined ? { timezone: requestedTz } : {}),
+        },
         timeoutMs,
       });
-      return { site: toSiteSummary(site!), timezone: "UTC", data };
+      return { site: toSiteSummary(site!), timezone: requestedTz ?? "UTC", data };
     },
   },
 
@@ -2772,6 +2784,8 @@ const COMMANDS: Record<string, CommandDef> = {
       }
 
       let targetPath = positionals[0]!;
+      resolveRequestPath(creds!.url, targetPath);
+
       const siteArg = strVal(values, "site");
       let resolvedSite: SiteSummary | undefined;
 
@@ -2796,6 +2810,8 @@ const COMMANDS: Record<string, CommandDef> = {
           { code: "INVALID_ARGS" },
         );
       }
+
+      const { requestPath } = resolveRequestPath(creds!.url, targetPath);
 
       const params: Record<string, string | number> = {};
       const hasRangeArg =
@@ -2827,7 +2843,7 @@ const COMMANDS: Record<string, CommandDef> = {
       });
 
       return {
-        path: targetPath,
+        path: requestPath,
         ...(resolvedSite ? { site: resolvedSite } : {}),
         ...(range ? { range } : {}),
         data,

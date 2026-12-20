@@ -497,22 +497,26 @@ EXAMPLES
 `,
 
   realtime: `USAGE
-  umami realtime --site <SITE> [--param KEY=VALUE]... [--timeout <MS>] [--pretty]
+  umami realtime --site <SITE> [--timezone <TZ>] [--param KEY=VALUE]... [--timeout <MS>] [--pretty]
 
 DESCRIPTION
-  Return the live realtime snapshot via GET /api/realtime/:websiteId, including recent
-  events, active countries, referrers, URLs, totals, and short-term series (last 30 minutes).
-  Umami always returns realtime series and event timestamps in UTC.
+  Return the live realtime snapshot via GET /api/realtime/:websiteId with recent events,
+  active countries, referrers, URLs, totals, and short-term series for the last 30 minutes.
+  The realtime command defaults to UTC and ignores UMAMI_TIMEZONE.
+  Passing --timezone <TZ> shifts series buckets to that IANA timezone, while individual
+  event createdAt timestamps remain UTC.
 
 OPTIONS
   --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
-  --timezone <TZ>      Accepted for compatibility (validated, though Umami returns UTC)
+  --timezone <TZ>      IANA timezone for series buckets; defaults to UTC and ignores
+                       UMAMI_TIMEZONE. Individual event createdAt timestamps remain UTC.
   --param KEY=VALUE    Repeatable Umami filter
   --timeout <MS>       HTTP timeout in milliseconds (default: 30000)
   --pretty             Pretty-print JSON output
 
 EXAMPLES
   umami realtime --site example.com
+  umami realtime --site example.com --timezone Europe/Istanbul
 `,
 
   pageviews: `USAGE

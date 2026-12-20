@@ -2,7 +2,7 @@
 
 Read-only AI agent skill and zero-dependency `umami` CLI for both self-hosted [Umami](https://github.com/umami-software/umami) v3 instances (`/api/*`) and [Umami Cloud](https://umami.is) (`https://api.umami.is/v1`, including `/v1/us` and `/v1/eu`).
 
-The installable skill folder (`skills/umami`) ships only `SKILL.md`, `references/api.md`, and a single minified bundle (`bin/umami.mjs`, ~124 KB).
+The installable skill folder (`skills/umami`) ships only `SKILL.md`, `references/api.md`, and a single minified bundle (`bin/umami.mjs`, ~127 KB).
 It has zero npm dependencies, requires no binary download or macOS notarization, and runs on Node.js 20+ or Bun across macOS, Linux, and Windows.
 
 ## Install

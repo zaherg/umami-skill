@@ -83,12 +83,39 @@ function getSystemTimezone(): string {
   return "UTC";
 }
 
+function normalizeHostname(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) {
+    return null;
+  }
+  const octets: [number, number, number, number] = [
+    Number(ipv4[1]),
+    Number(ipv4[2]),
+    Number(ipv4[3]),
+    Number(ipv4[4]),
+  ];
+  return octets.some((octet) => octet > 255) ? null : octets;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = normalizeHostname(hostname);
+  if (host === "localhost" || host === "::1") {
+    return true;
+  }
+  const octets = parseIpv4Octets(host);
+  return octets !== null && octets[0] === 127;
+}
+
 function isLocalOrPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (isLoopbackHost(hostname)) {
+    return true;
+  }
+  const host = normalizeHostname(hostname);
   if (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "::1" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".lan") ||
@@ -101,16 +128,10 @@ function isLocalOrPrivateHost(hostname: string): boolean {
   if (!host.includes(".") && !host.includes(":")) {
     return true;
   }
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    const c = Number(ipv4[3]);
-    const d = Number(ipv4[4]);
-    if ([a, b, c, d].some((octet) => octet > 255)) {
-      return false;
-    }
-    if (a === 10 || a === 127) {
+  const octets = parseIpv4Octets(host);
+  if (octets) {
+    const [a, b] = octets;
+    if (a === 10) {
       return true;
     }
     if (a === 172 && b >= 16 && b <= 31) {
@@ -134,8 +155,12 @@ const UMAMI_CLOUD_V1_PATHS = new Set(["/v1", "/v1/us", "/v1/eu"]);
 export function isUmamiCloudUrl(baseUrl: string): boolean {
   try {
     const parsed = new URL(baseUrl);
-    if (parsed.hostname.toLowerCase() === UMAMI_CLOUD_API_HOST) {
+    const host = parsed.hostname.toLowerCase();
+    if (host === UMAMI_CLOUD_API_HOST || host === UMAMI_CLOUD_APP_HOST) {
       return true;
+    }
+    if (!isLoopbackHost(parsed.hostname)) {
+      return false;
     }
     const cleanPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
     return UMAMI_CLOUD_V1_PATHS.has(cleanPath);

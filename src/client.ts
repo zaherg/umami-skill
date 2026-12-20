@@ -5,6 +5,7 @@ import {
   isUmamiCloudUrl,
   redactSecret,
   sanitizeOutputValue,
+  validateBaseUrl,
 } from "./config.ts";
 
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -208,19 +209,38 @@ export function parseExtraParams(
   return params;
 }
 
-export function validateApiPath(rawPath: string): string {
+function parseApiPath(rawPath: string): {
+  canonicalPath: string;
+  sourcePrefix: "/api" | "/v1" | "/v1/us" | "/v1/eu";
+} {
   const path = rawPath.trim();
-  if (!path.startsWith("/api/") && !path.startsWith("/v1/")) {
+  if (/[\s\x00-\x1f\x7f]/.test(path)) {
+    throw new CliError("API path must not contain whitespace or control characters.", {
+      code: "INVALID_PATH",
+    });
+  }
+  if (
+    path.includes("?") ||
+    path.includes("#") ||
+    path.includes("\\") ||
+    /%(?:2f|5c)/i.test(path)
+  ) {
+    throw new CliError(
+      "API path must not contain query strings ('?'), fragments ('#'), backslashes, or encoded path separators. Pass query parameters via --param KEY=VALUE.",
+      { code: "INVALID_PATH" },
+    );
+  }
+  if (!/^\/(?:api|v1)(?:\/|$)/.test(path)) {
     throw new CliError("API path must start with '/api/' (or '/v1/' for Umami Cloud).", {
       code: "INVALID_PATH",
     });
   }
-  if (path.includes("?") || path.includes("#") || path.includes("\\")) {
-    throw new CliError(
-      "API path must not contain query strings ('?'), fragments ('#'), or backslashes. Pass query parameters via --param KEY=VALUE.",
-      { code: "INVALID_PATH" },
-    );
+  if (/^\/(?:api|v1(?:\/(?:us|eu))?)\/?$/i.test(path)) {
+    throw new CliError("API path must include a resource segment after '/api/' or '/v1/'.", {
+      code: "INVALID_PATH",
+    });
   }
+
   let decoded: string;
   try {
     decoded = decodeURIComponent(path);
@@ -229,13 +249,77 @@ export function validateApiPath(rawPath: string): string {
       code: "INVALID_PATH",
     });
   }
-  const normalized = decoded.replace(/[\\/]+/g, "/").toLowerCase();
-  if (normalized.split("/").includes("..")) {
-    throw new CliError("API path must not contain path traversal ('..').", {
+  if (/[\s\x00-\x1f\x7f]/.test(decoded)) {
+    throw new CliError("API path must not contain whitespace or control characters.", {
       code: "INVALID_PATH",
     });
   }
-  const canonicalNormalized = normalized.replace(/^\/v1(?:\/(?:us|eu))?(?=\/)/, "/api");
+
+  const rawSegments = path.split("/");
+  const decodedSegments = decoded.split("/");
+
+  let sourcePrefix: "/api" | "/v1" | "/v1/us" | "/v1/eu";
+  let resourceStartIndex: number;
+  if (rawSegments[1] === "api") {
+    sourcePrefix = "/api";
+    resourceStartIndex = 2;
+  } else {
+    const seg2 = decodedSegments[2]?.toLowerCase();
+    if (seg2 === "us") {
+      sourcePrefix = "/v1/us";
+      resourceStartIndex = 3;
+    } else if (seg2 === "eu") {
+      sourcePrefix = "/v1/eu";
+      resourceStartIndex = 3;
+    } else {
+      sourcePrefix = "/v1";
+      resourceStartIndex = 2;
+    }
+  }
+
+  for (let i = 1; i < decodedSegments.length; i += 1) {
+    if (decodedSegments[i] === "..") {
+      throw new CliError("API path must not contain path traversal ('..').", {
+        code: "INVALID_PATH",
+      });
+    }
+  }
+  for (let i = 1; i < decodedSegments.length; i += 1) {
+    if (decodedSegments[i] === ".") {
+      throw new CliError("API path must not contain dot segments ('.').", {
+        code: "INVALID_PATH",
+      });
+    }
+  }
+  for (let i = 1; i < decodedSegments.length; i += 1) {
+    if (decodedSegments[i] === "") {
+      if (i === decodedSegments.length - 1) {
+        if (decodedSegments.length <= resourceStartIndex + 1) {
+          throw new CliError(
+            "API path must include a resource segment after '/api/' or '/v1/'.",
+            { code: "INVALID_PATH" },
+          );
+        }
+        throw new CliError(
+          "API path must not contain empty '//' segments or trailing slashes.",
+          { code: "INVALID_PATH" },
+        );
+      }
+      throw new CliError("API path must not contain empty '//' segments.", {
+        code: "INVALID_PATH",
+      });
+    }
+  }
+
+  const resourceRaw = rawSegments.slice(resourceStartIndex);
+  const resourceDecoded = decodedSegments.slice(resourceStartIndex);
+  if (resourceDecoded.length === 0) {
+    throw new CliError("API path must include a resource segment after '/api/' or '/v1/'.", {
+      code: "INVALID_PATH",
+    });
+  }
+
+  const canonicalNormalized = `/api/${resourceDecoded.join("/").toLowerCase()}`;
   for (const blocked of BLOCKED_API_PREFIXES) {
     if (canonicalNormalized === blocked || canonicalNormalized.startsWith(`${blocked}/`)) {
       throw new CliError(
@@ -244,13 +328,62 @@ export function validateApiPath(rawPath: string): string {
       );
     }
   }
-  const canonicalPath = path.replace(/^\/v1(?:\/(?:us|eu))?(?=\/)/i, "/api");
-  if (!canonicalPath.startsWith("/api/") || canonicalPath === "/api/") {
-    throw new CliError("API path must include a resource segment after '/api/' or '/v1/'.", {
+
+  const canonicalPath = `/api/${resourceRaw.join("/")}`;
+  const urlCheckPath = canonicalPath.replaceAll(
+    "{websiteId}",
+    "00000000-0000-4000-8000-000000000000",
+  );
+  if (new URL(`https://umami.invalid${urlCheckPath}`).pathname !== urlCheckPath) {
+    throw new CliError("API path contains unencoded special characters.", {
       code: "INVALID_PATH",
     });
   }
-  return canonicalPath;
+
+  return { canonicalPath, sourcePrefix };
+}
+
+export function validateApiPath(rawPath: string): string {
+  return parseApiPath(rawPath).canonicalPath;
+}
+
+export function resolveRequestPath(
+  baseUrl: string,
+  rawPath: string,
+): {
+  normalizedBaseUrl: string;
+  cloudMode: boolean;
+  wirePath: string;
+  requestPath: string;
+} {
+  const normalizedBaseUrl = validateBaseUrl(baseUrl);
+  const { canonicalPath, sourcePrefix } = parseApiPath(rawPath);
+  const cloudMode = isUmamiCloudUrl(normalizedBaseUrl);
+
+  if (sourcePrefix !== "/api") {
+    if (!cloudMode) {
+      throw new CliError(
+        "Paths starting with '/v1/' are only valid for Umami Cloud. Use '/api/...' for self-hosted Umami.",
+        { code: "INVALID_PATH" },
+      );
+    }
+    if (sourcePrefix === "/v1/us" || sourcePrefix === "/v1/eu") {
+      const baseCloudPath = new URL(normalizedBaseUrl).pathname.toLowerCase();
+      if (sourcePrefix !== baseCloudPath) {
+        throw new CliError(
+          `Regional path '${sourcePrefix}/...' conflicts with configured UMAMI_URL '${normalizedBaseUrl}'. Use '/v1/...' (or '/api/...') or update UMAMI_URL.`,
+          { code: "INVALID_PATH" },
+        );
+      }
+    }
+  }
+
+  const wirePath = cloudMode ? canonicalPath.slice(4) : canonicalPath;
+  const basePathname = new URL(normalizedBaseUrl).pathname.replace(/\/+$/, "");
+  const requestPath = wirePath.includes("{websiteId}")
+    ? `${basePathname}${wirePath}`
+    : new URL(`${normalizedBaseUrl}${wirePath}`).pathname;
+  return { normalizedBaseUrl, cloudMode, wirePath, requestPath };
 }
 
 function safeErrorDetail(body: string, apiKey?: string): string {
@@ -293,9 +426,7 @@ export async function apiGet(options: {
   timeoutMs?: number;
 }): Promise<unknown> {
   const { baseUrl, apiKey, path, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
-  const cleanPath = validateApiPath(path);
-  const cloudMode = isUmamiCloudUrl(baseUrl);
-  const wirePath = cloudMode ? cleanPath.slice(4) : cleanPath;
+  const { normalizedBaseUrl, cloudMode, wirePath } = resolveRequestPath(baseUrl, path);
 
   const search = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -305,7 +436,7 @@ export async function apiGet(options: {
     search.set(k, String(v));
   }
   const qs = search.toString();
-  const url = `${baseUrl}${wirePath}${qs ? `?${qs}` : ""}`;
+  const url = `${normalizedBaseUrl}${wirePath}${qs ? `?${qs}` : ""}`;
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -330,7 +461,7 @@ export async function apiGet(options: {
       const locHint = location ? ` (Location: ${redactSecret(location, apiKey)})` : "";
       throw new ApiError(
         response.status,
-        `Unexpected HTTP ${response.status} redirect from ${baseUrl}${locHint}. Refusing to forward credentials across redirects; update UMAMI_URL to the canonical destination URL.`,
+        `Unexpected HTTP ${response.status} redirect from ${normalizedBaseUrl}${locHint}. Refusing to forward credentials across redirects; update UMAMI_URL to the canonical destination URL.`,
         "UNEXPECTED_REDIRECT",
       );
     }
@@ -344,13 +475,13 @@ export async function apiGet(options: {
     if (name === "TimeoutError" || name === "AbortError") {
       throw new ApiError(
         null,
-        `Timed out reaching Umami at ${baseUrl} after ${timeoutMs}ms.`,
+        `Timed out reaching Umami at ${normalizedBaseUrl} after ${timeoutMs}ms.`,
         "TIMEOUT",
       );
     }
     throw new ApiError(
       null,
-      `Could not reach Umami at ${baseUrl}. Check UMAMI_URL and network access.`,
+      `Could not reach Umami at ${normalizedBaseUrl}. Check UMAMI_URL and network access.`,
       "NETWORK_ERROR",
     );
   }

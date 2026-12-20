@@ -4,13 +4,16 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import pkg from "../package.json";
 import {
+  apiGet,
   extractActiveCount,
   FILTER_COLUMN_NAMES,
   normalizeStats,
   parseExtraParams,
+  resolveRequestPath,
   validateApiPath,
 } from "../src/client.ts";
 import {
+  CliError,
   isUmamiCloudUrl,
   redactSecret,
   sanitizeOutputValue,
@@ -91,6 +94,9 @@ describe("validation and security helpers", () => {
     expect(validateBaseUrl("https://analytics.example.com/")).toBe(
       "https://analytics.example.com",
     );
+    expect(validateBaseUrl("https://analytics.example.com/v1")).toBe(
+      "https://analytics.example.com/v1",
+    );
     expect(validateBaseUrl("http://localhost:3000/")).toBe("http://localhost:3000");
     expect(validateBaseUrl("http://127.0.0.1:3000")).toBe("http://127.0.0.1:3000");
     expect(validateBaseUrl("http://192.168.1.50:3000")).toBe("http://192.168.1.50:3000");
@@ -101,8 +107,20 @@ describe("validation and security helpers", () => {
     expect(validateBaseUrl("https://api.umami.is/v1/us")).toBe("https://api.umami.is/v1/us");
     expect(validateBaseUrl("https://cloud.umami.is/")).toBe("https://api.umami.is/v1");
     expect(isUmamiCloudUrl("https://api.umami.is/v1")).toBe(true);
+    expect(isUmamiCloudUrl("https://api.umami.is/v1/us")).toBe(true);
     expect(isUmamiCloudUrl("https://api.umami.is/v1/eu")).toBe(true);
+    expect(isUmamiCloudUrl("https://cloud.umami.is")).toBe(true);
+    expect(isUmamiCloudUrl("http://127.0.0.1:4321/v1")).toBe(true);
+    expect(isUmamiCloudUrl("http://127.1.2.3:4321/v1")).toBe(true);
+    expect(isUmamiCloudUrl("http://localhost:4321/v1/eu")).toBe(true);
+    expect(isUmamiCloudUrl("http://[::1]:4321/v1/us")).toBe(true);
     expect(isUmamiCloudUrl("https://analytics.example.com")).toBe(false);
+    expect(isUmamiCloudUrl("https://analytics.example.com/v1")).toBe(false);
+    expect(isUmamiCloudUrl("https://analytics.example.com/v1/eu")).toBe(false);
+    expect(isUmamiCloudUrl("http://192.168.1.50:3000/v1")).toBe(false);
+    expect(isUmamiCloudUrl("http://umami:3000/v1")).toBe(false);
+    expect(isUmamiCloudUrl("http://127.0.0.1:3000")).toBe(false);
+    expect(isUmamiCloudUrl("http://localhost:3000/umami")).toBe(false);
 
     expect(() => validateBaseUrl("http://analytics.example.com")).toThrow(/cleartext http/i);
     expect(() => validateBaseUrl("http://api.umami.is/v1")).toThrow(/cleartext http/i);
@@ -123,25 +141,240 @@ describe("validation and security helpers", () => {
     expect(() => validateApiKey("umami_abc\ndef")).toThrow(/whitespace/i);
   });
 
-  test("validateApiPath rejects traversal, queries, non-/api, and blocked auth/admin paths", () => {
+  test("validateApiPath rejects traversal, dots, control chars, duplicate slashes, queries, non-/api, and blocked auth/admin paths", () => {
+    const expectErrorCode = (fn: () => unknown, code: string, pattern?: RegExp) => {
+      let caught: unknown;
+      try {
+        fn();
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      expect((caught as CliError).code).toBe(code);
+      if (pattern) {
+        expect((caught as CliError).message).toMatch(pattern);
+      }
+    };
+
     expect(validateApiPath("/api/websites")).toBe("/api/websites");
     expect(validateApiPath("/v1/websites")).toBe("/api/websites");
     expect(validateApiPath("/v1/eu/websites")).toBe("/api/websites");
+    expect(validateApiPath("/v1/%65%75/websites")).toBe("/api/websites");
     expect(validateApiPath(`/api/websites/${SITE_A_ID}/retention`)).toBe(
       `/api/websites/${SITE_A_ID}/retention`,
     );
+    expect(validateApiPath("/api/websites/{websiteId}/retention")).toBe(
+      "/api/websites/{websiteId}/retention",
+    );
 
-    expect(() => validateApiPath("/websites")).toThrow(/\/api\//);
-    expect(() => validateApiPath("/api/websites?foo=1")).toThrow(/query/i);
-    expect(() => validateApiPath("/api/websites/../admin/users")).toThrow(/traversal/i);
-    expect(() => validateApiPath("/api/websites/%2e%2e/admin/users")).toThrow(/traversal/i);
-    expect(() => validateApiPath("/v1/%2e%2e/admin/users")).toThrow(/traversal/i);
-    expect(() => validateApiPath("/api/auth/login")).toThrow(/blocked/i);
-    expect(() => validateApiPath("/v1/users")).toThrow(/blocked/i);
-    expect(() => validateApiPath("/v1/eu/me/password")).toThrow(/blocked/i);
-    expect(() => validateApiPath("/api/me/api-keys")).toThrow(/blocked/i);
-    expect(() => validateApiPath("/api/admin/users")).toThrow(/blocked/i);
-    expect(() => validateApiPath("/api/2fa/status")).toThrow(/blocked/i);
+    expectErrorCode(() => validateApiPath("/websites"), "INVALID_PATH", /\/api\//);
+    expectErrorCode(() => validateApiPath("/api"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/api/"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/v1"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/v1/"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/v1/eu"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/v1/us/"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/v1/%65%75"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/v1/%65%75/"), "INVALID_PATH", /resource segment/i);
+    expectErrorCode(() => validateApiPath("/api/websites?foo=1"), "INVALID_PATH", /query/i);
+    expectErrorCode(() => validateApiPath("/api/websites/../admin/users"), "INVALID_PATH", /traversal/i);
+    expectErrorCode(() => validateApiPath("/api/websites/%2e%2e/admin/users"), "INVALID_PATH", /traversal/i);
+    expectErrorCode(() => validateApiPath("/v1/%2e%2e/admin/users"), "INVALID_PATH", /traversal/i);
+
+    for (const badDotPath of [
+      "/api/.",
+      "/v1/.",
+      "/api/./auth/login",
+      "/api/%2e/auth/login",
+      "/v1/eu/./auth/login",
+    ]) {
+      expectErrorCode(() => validateApiPath(badDotPath), "INVALID_PATH", /dot/i);
+    }
+
+    for (const badWhitespaceOrControlPath of [
+      "/api/.\t./secret",
+      "/api/au\tth/login",
+      "/v1/e\tu/websites",
+      "/api/%09auth/login",
+      "/api/share/my slug",
+      "/api/\x00websites",
+    ]) {
+      expectErrorCode(() => validateApiPath(badWhitespaceOrControlPath), "INVALID_PATH");
+    }
+
+    for (const badSeparatorOrEmptySegmentPath of [
+      "/api//websites",
+      "/v1//websites",
+      "/v1/eu%2fwebsites",
+      "/api/websites/",
+      "/api/websites/abc<def",
+      "/api/websites/abc{def",
+    ]) {
+      expectErrorCode(() => validateApiPath(badSeparatorOrEmptySegmentPath), "INVALID_PATH");
+    }
+
+    expectErrorCode(() => validateApiPath("/api/auth/login"), "BLOCKED_PATH", /blocked/i);
+    expectErrorCode(() => validateApiPath("/api/%61uth/login"), "BLOCKED_PATH", /blocked/i);
+    expectErrorCode(() => validateApiPath("/v1/users"), "BLOCKED_PATH", /blocked/i);
+    expectErrorCode(() => validateApiPath("/v1/eu/me/password"), "BLOCKED_PATH", /blocked/i);
+    expectErrorCode(() => validateApiPath("/api/me/api-keys"), "BLOCKED_PATH", /blocked/i);
+    expectErrorCode(() => validateApiPath("/api/admin/users"), "BLOCKED_PATH", /blocked/i);
+    expectErrorCode(() => validateApiPath("/api/2fa/status"), "BLOCKED_PATH", /blocked/i);
+  });
+
+  test("resolveRequestPath validates Cloud vs self-hosted routing and computes effective request paths", () => {
+    const validCases: Array<{
+      baseUrl: string;
+      path: string;
+      expected: ReturnType<typeof resolveRequestPath>;
+    }> = [
+      {
+        baseUrl: "https://analytics.example.com",
+        path: "/api/websites",
+        expected: {
+          normalizedBaseUrl: "https://analytics.example.com",
+          cloudMode: false,
+          wirePath: "/api/websites",
+          requestPath: "/api/websites",
+        },
+      },
+      {
+        baseUrl: "https://analytics.example.com/",
+        path: "/api/websites",
+        expected: {
+          normalizedBaseUrl: "https://analytics.example.com",
+          cloudMode: false,
+          wirePath: "/api/websites",
+          requestPath: "/api/websites",
+        },
+      },
+      {
+        baseUrl: "https://analytics.example.com/umami",
+        path: "/api/websites",
+        expected: {
+          normalizedBaseUrl: "https://analytics.example.com/umami",
+          cloudMode: false,
+          wirePath: "/api/websites",
+          requestPath: "/umami/api/websites",
+        },
+      },
+      {
+        baseUrl: "https://analytics.example.com/v1",
+        path: "/api/websites",
+        expected: {
+          normalizedBaseUrl: "https://analytics.example.com/v1",
+          cloudMode: false,
+          wirePath: "/api/websites",
+          requestPath: "/v1/api/websites",
+        },
+      },
+      {
+        baseUrl: "https://api.umami.is",
+        path: "/v1/websites",
+        expected: {
+          normalizedBaseUrl: "https://api.umami.is/v1",
+          cloudMode: true,
+          wirePath: "/websites",
+          requestPath: "/v1/websites",
+        },
+      },
+      {
+        baseUrl: "https://cloud.umami.is",
+        path: "/v1/websites",
+        expected: {
+          normalizedBaseUrl: "https://api.umami.is/v1",
+          cloudMode: true,
+          wirePath: "/websites",
+          requestPath: "/v1/websites",
+        },
+      },
+      {
+        baseUrl: "https://api.umami.is/v1/eu",
+        path: "/v1/websites",
+        expected: {
+          normalizedBaseUrl: "https://api.umami.is/v1/eu",
+          cloudMode: true,
+          wirePath: "/websites",
+          requestPath: "/v1/eu/websites",
+        },
+      },
+      {
+        baseUrl: "https://api.umami.is/v1/eu/",
+        path: "/v1/eu/websites",
+        expected: {
+          normalizedBaseUrl: "https://api.umami.is/v1/eu",
+          cloudMode: true,
+          wirePath: "/websites",
+          requestPath: "/v1/eu/websites",
+        },
+      },
+      {
+        baseUrl: "https://api.umami.is/v1/eu",
+        path: "/v1/%65%75/websites",
+        expected: {
+          normalizedBaseUrl: "https://api.umami.is/v1/eu",
+          cloudMode: true,
+          wirePath: "/websites",
+          requestPath: "/v1/eu/websites",
+        },
+      },
+      {
+        baseUrl: "https://api.umami.is/v1/eu",
+        path: "/api/websites",
+        expected: {
+          normalizedBaseUrl: "https://api.umami.is/v1/eu",
+          cloudMode: true,
+          wirePath: "/websites",
+          requestPath: "/v1/eu/websites",
+        },
+      },
+    ];
+
+    for (const { baseUrl, path, expected } of validCases) {
+      const res = resolveRequestPath(baseUrl, path);
+      expect(res).toEqual(expected);
+      expect(new URL(`${res.normalizedBaseUrl}${res.wirePath}`).pathname).toBe(res.requestPath);
+    }
+
+    expect(
+      resolveRequestPath("https://analytics.example.com/", "/api/websites/{websiteId}/retention"),
+    ).toEqual({
+      normalizedBaseUrl: "https://analytics.example.com",
+      cloudMode: false,
+      wirePath: "/api/websites/{websiteId}/retention",
+      requestPath: "/api/websites/{websiteId}/retention",
+    });
+
+    expect(() =>
+      resolveRequestPath("https://analytics.example.com", "/v1/websites"),
+    ).toThrow(/Umami Cloud/);
+    expect(() =>
+      resolveRequestPath("https://analytics.example.com/v1", "/v1/websites"),
+    ).toThrow(/Umami Cloud/);
+    expect(() =>
+      resolveRequestPath("https://api.umami.is/v1/us", "/v1/eu/websites"),
+    ).toThrow(/conflicts with configured UMAMI_URL/);
+    expect(() =>
+      resolveRequestPath("https://api.umami.is/v1/us", "/v1/%65%75/websites"),
+    ).toThrow(/conflicts with configured UMAMI_URL/);
+    expect(() =>
+      resolveRequestPath("https://api.umami.is/v1", "/v1/eu/websites"),
+    ).toThrow(/conflicts with configured UMAMI_URL/);
+
+    for (const [baseUrl, invalidPath] of [
+      ["https://api.umami.is/v1/eu", "/v1//eu/websites"],
+      ["https://api.umami.is/v1/eu", "/v1/./eu/websites"],
+      ["https://api.umami.is/v1/eu", "/v1/eu%2fwebsites"],
+    ] as const) {
+      let caught: unknown;
+      try {
+        resolveRequestPath(baseUrl, invalidPath);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      expect((caught as CliError).code).toBe("INVALID_PATH");
+    }
   });
 
   test("parseExtraParams numbers repeatable filter columns, rejects unsupported entry/exit/domain filters, and leaves raw open", () => {
@@ -328,6 +561,24 @@ describe("date range and timezone math", () => {
     expect(resolveTimeUnitInfo(base, base + 90 * 60_000, "minute")).toEqual({
       unit: "hour",
       requestedUnit: "minute",
+    });
+    expect(resolveTimeUnitInfo(Date.UTC(2026, 0, 1), Date.UTC(2026, 7, 31), "day")).toEqual({
+      unit: "day",
+    });
+    expect(resolveTimeUnitInfo(Date.UTC(2026, 0, 1), Date.UTC(2026, 8, 1), "day")).toEqual({
+      unit: "month",
+      requestedUnit: "day",
+    });
+    expect(resolveTimeUnitInfo(Date.UTC(2024, 0, 1), Date.UTC(2026, 0, 31), "day")).toEqual({
+      unit: "month",
+      requestedUnit: "day",
+    });
+    expect(resolveTimeUnitInfo(Date.UTC(2024, 0, 1), Date.UTC(2026, 1, 1), "day")).toEqual({
+      unit: "year",
+      requestedUnit: "day",
+    });
+    expect(resolveTimeUnitInfo(Date.UTC(2024, 0, 1), Date.UTC(2026, 1, 1), "month")).toEqual({
+      unit: "month",
     });
   });
 });
@@ -591,10 +842,22 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
           });
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/sessions/stats`) {
-          return Response.json({ pageviews: 500, visitors: 200 });
+          return Response.json({
+            pageviews: { value: 500 },
+            visitors: { value: 200 },
+            visits: { value: 250 },
+            countries: { value: 12 },
+            events: { value: 85 },
+          });
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/sessions/weekly`) {
           return Response.json([[0, 1, 2]]);
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/sessions/s1`) {
+          return Response.json({ id: "s1", country: "US", visits: 2, views: 5 });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/sessions/s1/properties`) {
+          return Response.json([{ dataKey: "tier", dataType: 1, stringValue: "enterprise" }]);
         }
 
         if (u.pathname === `/api/websites/${SITE_A_ID}/daterange`) {
@@ -742,7 +1005,7 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
 
         if (u.pathname === `/api/websites/${SITE_A_ID}/journeys`) {
           return Response.json([
-            { items: ["/", "/pricing", "/signup"], count: 24 },
+            { e1: "/", e2: "/pricing", e3: "/signup", e4: null, count: 24 },
           ]);
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/attribution`) {
@@ -756,6 +1019,23 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
             page: 1,
             pageSize: 100,
           });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}`) {
+          return Response.json({
+            id: GOAL_A_ID,
+            name: "Signup Goal",
+            type: "goal",
+            parameters: { type: "event", value: "signup" },
+          });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/stats`) {
+          return Response.json({ num: 15, total: 100 });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/summary`) {
+          return Response.json({ num: 15, total: 100, rate: 15 });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/chart`) {
+          return Response.json([{ t: "2026-12-10T00:00:00Z", num: 5, total: 30 }]);
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/goals/stats`) {
           return Response.json({ num: 15, total: 100 });
@@ -771,6 +1051,18 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
             page: 1,
             pageSize: 100,
           });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}`) {
+          return Response.json({ id: FUNNEL_A_ID, name: "Checkout Funnel", type: "funnel" });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/stats`) {
+          return Response.json([{ type: "path", value: "/", visitors: 100, dropoff: 0 }]);
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/chart`) {
+          return Response.json([{ t: "2026-12-10T00:00:00Z", rate: 42 }]);
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/breakdown`) {
+          return Response.json([{ field: "US", visitors: 60, rate: 45 }]);
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/times`) {
           return Response.json([{ step: 2, medianSeconds: 34 }]);
@@ -792,7 +1084,14 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
         }
 
         if (u.pathname === `/api/websites/${SITE_A_ID}/performance/stats`) {
-          return Response.json({ lcp: 1850, inp: 95, cls: 0.04, fcp: 920, ttfb: 210 });
+          return Response.json({
+            lcp: { p50: 1200, p75: 1850, p95: 2400 },
+            inp: { p50: 60, p75: 95, p95: 160 },
+            cls: { p50: 0.02, p75: 0.04, p95: 0.09 },
+            fcp: { p50: 700, p75: 920, p95: 1400 },
+            ttfb: { p50: 150, p75: 210, p95: 380 },
+            count: 310,
+          });
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/performance/chart`) {
           return Response.json([{ t: "2026-12-10T00:00:00Z", p75: 1800 }]);
@@ -815,6 +1114,17 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
         if (u.pathname === `/api/websites/${SITE_A_ID}/errors/values`) {
           return Response.json([{ value: "v1.4.0", count: 14 }]);
         }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/errors/iss-1`) {
+          return Response.json({
+            id: "iss-1",
+            name: "TypeError",
+            message: "x is null",
+            status: "unresolved",
+          });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/errors/iss-1/values`) {
+          return Response.json([{ value: "Chrome", count: 9 }]);
+        }
         if (u.pathname === `/api/websites/${SITE_A_ID}/errors/iss-1/events`) {
           return Response.json({ data: [{ id: "err-ev-1" }], count: 1, page: 1, pageSize: 25 });
         }
@@ -822,18 +1132,48 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
         if (u.pathname === `/api/websites/${SITE_A_ID}/revenue/stats`) {
           return Response.json({ sum: 4200, count: 42, comparison: { sum: 3500, count: 35 } });
         }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/revenue/chart`) {
+          return Response.json([{ x: "USD", t: "2026-12-10T00:00:00Z", y: 600 }]);
+        }
         if (u.pathname === `/api/websites/${SITE_A_ID}/revenue/metrics`) {
-          return Response.json([{ x: "US", y: 3100 }]);
+          return Response.json([{ name: "US", value: 3100 }]);
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/revenue/sessions`) {
           return Response.json({ data: [{ id: "s1", sum: 100 }], count: 1, page: 1, pageSize: 20 });
         }
 
+        if (u.pathname === `/api/websites/${SITE_A_ID}/event-data`) {
+          return Response.json({
+            data: [{ id: "ev-1", eventName: "signup", propertyName: "plan" }],
+            count: 1,
+            page: 2,
+            pageSize: 10,
+          });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/event-data/stats`) {
+          return Response.json({ events: 12, properties: 4, records: 38 });
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/event-data/properties`) {
+          return Response.json([{ eventName: "signup", propertyName: "plan", total: 19 }]);
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/event-data/fields`) {
+          return Response.json([
+            { propertyName: "plan", dataType: 1, value: "pro", total: 19 },
+          ]);
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/event-data/events`) {
+          return Response.json([
+            { eventName: "signup", propertyName: "plan", dataType: 1, total: 19 },
+          ]);
+        }
         if (u.pathname === `/api/websites/${SITE_A_ID}/event-data/values`) {
           return Response.json([{ value: "pro", total: 19 }]);
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/event-data/ev-1`) {
           return Response.json([{ dataKey: "plan", stringValue: "pro" }]);
+        }
+        if (u.pathname === `/api/websites/${SITE_A_ID}/session-data/properties`) {
+          return Response.json([{ propertyName: "tier", total: 6 }]);
         }
         if (u.pathname === `/api/websites/${SITE_A_ID}/session-data/values`) {
           return Response.json([{ value: "enterprise", total: 6 }]);
@@ -1101,7 +1441,21 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
       { env },
     );
     expect(rawRet.exitCode).toBe(0);
+    expect(JSON.parse(rawRet.stdout).path).toBe(`/api/websites/${SITE_A_ID}/retention`);
     expect(JSON.parse(rawRet.stdout).data[0].percentage).toBe(40);
+
+    const rawV1SelfHosted = await runCli(["raw", "/v1/websites"], { env });
+    expect(rawV1SelfHosted.exitCode).toBe(1);
+    expect(JSON.parse(rawV1SelfHosted.stderr).error.code).toBe("INVALID_PATH");
+
+    const websitesListCallsBefore = websitesListCalls;
+    const rawV1TemplateSelfHosted = await runCli(
+      ["raw", "/v1/websites/{websiteId}/retention", "--site", "Main Blog"],
+      { env },
+    );
+    expect(rawV1TemplateSelfHosted.exitCode).toBe(1);
+    expect(JSON.parse(rawV1TemplateSelfHosted.stderr).error.code).toBe("INVALID_PATH");
+    expect(websitesListCalls).toBe(websitesListCallsBefore);
 
     const meRes = await runCli(["raw", "/api/me"], { env });
     expect(meRes.exitCode).toBe(0);
@@ -1271,51 +1625,75 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     expect(
       (await runCli(["journeys", "--site", SITE_A_ID, "--steps", "1"], { env })).exitCode,
     ).toBe(1);
-    expect(
-      (
-        await runCli(
-          ["journeys", "--site", SITE_A_ID, "--steps", "4", "--start-step", "/pricing"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
-    expect(
-      (
-        await runCli(
-          [
-            "attribution",
-            "--site",
-            SITE_A_ID,
-            "--type",
-            "event",
-            "--step",
-            "signup",
-            "--model",
-            "last-click",
-          ],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
+    const journeyRes = await runCli(
+      [
+        "journeys",
+        "--site",
+        SITE_A_ID,
+        "--steps",
+        "4",
+        "--start-step",
+        "/pricing",
+        "--end-step",
+        "/signup",
+      ],
+      { env },
+    );
+    expect(journeyRes.exitCode).toBe(0);
+    expect(JSON.parse(journeyRes.stdout).data).toEqual([
+      { e1: "/", e2: "/pricing", e3: "/signup", e4: null, count: 24 },
+    ]);
+    const journeyQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/journeys`]);
+    expect(journeyQs.get("steps")).toBe("4");
+    expect(journeyQs.get("startStep")).toBe("/pricing");
+    expect(journeyQs.get("endStep")).toBe("/signup");
+
+    const attrRes = await runCli(
+      [
+        "attribution",
+        "--site",
+        SITE_A_ID,
+        "--type",
+        "event",
+        "--step",
+        "signup",
+        "--model",
+        "last-click",
+        "--currency",
+        "usd",
+      ],
+      { env },
+    );
+    expect(attrRes.exitCode).toBe(0);
+    expect(JSON.parse(attrRes.stdout).currency).toBe("USD");
+    const attrQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/attribution`]);
+    expect(attrQs.get("type")).toBe("event");
+    expect(attrQs.get("step")).toBe("signup");
+    expect(attrQs.get("model")).toBe("last-click");
+    expect(attrQs.get("currency")).toBe("USD");
 
     // goals (list, saved breakdown, ad-hoc)
     expect(JSON.parse((await runCli(["goals", "--site", SITE_A_ID], { env })).stdout).count).toBe(1);
-    expect(
-      (
-        await runCli(
-          ["goals", "--site", SITE_A_ID, "--id", GOAL_A_ID, "--breakdown", "country"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
-    expect(
-      (
-        await runCli(
-          ["goals", "--site", SITE_A_ID, "--type", "path", "--value", "/thank-you"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
+    const goalBd = await runCli(
+      ["goals", "--site", SITE_A_ID, "--id", GOAL_A_ID, "--breakdown", "country"],
+      { env },
+    );
+    expect(goalBd.exitCode).toBe(0);
+    expect(JSON.parse(goalBd.stdout).mode).toBe("breakdown");
+    const goalBdQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/breakdown`],
+    );
+    expect(goalBdQs.get("field")).toBe("country");
+
+    const adhocGoal = await runCli(
+      ["goals", "--site", SITE_A_ID, "--type", "path", "--value", "/thank-you"],
+      { env },
+    );
+    expect(adhocGoal.exitCode).toBe(0);
+    expect(JSON.parse(adhocGoal.stdout).mode).toBe("adhoc-stats");
+    const adhocGoalQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/goals/stats`]);
+    expect(adhocGoalQs.get("type")).toBe("path");
+    expect(adhocGoalQs.get("value")).toBe("/thank-you");
 
     // funnels (list, saved times, ad-hoc JSON encoding preserving colons in event names)
     expect(JSON.parse((await runCli(["funnels", "--site", SITE_A_ID], { env })).stdout).count).toBe(1);
@@ -1347,14 +1725,34 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     expect(funnelQs.get("strict")).toBe("true");
 
     // performance (stats, chart, metrics, and rejecting unsupported --type country)
-    expect((await runCli(["performance", "--site", SITE_A_ID], { env })).exitCode).toBe(0);
-    expect(
-      (await runCli(["performance", "--site", SITE_A_ID, "--chart", "--metric", "lcp"], { env }))
-        .exitCode,
-    ).toBe(0);
-    expect(
-      (await runCli(["performance", "--site", SITE_A_ID, "--type", "path"], { env })).exitCode,
-    ).toBe(0);
+    const perfStats = await runCli(["performance", "--site", SITE_A_ID], { env });
+    expect(perfStats.exitCode).toBe(0);
+    expect(JSON.parse(perfStats.stdout).data.lcp).toEqual({ p50: 1200, p75: 1850, p95: 2400 });
+
+    const perfChart = await runCli(
+      ["performance", "--site", SITE_A_ID, "--chart", "--metric", "lcp"],
+      { env },
+    );
+    expect(perfChart.exitCode).toBe(0);
+    expect(JSON.parse(perfChart.stdout).mode).toBe("chart");
+    const perfChartQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/performance/chart`],
+    );
+    expect(perfChartQs.get("metric")).toBe("lcp");
+    expect(perfChartQs.get("unit")).toBe("day");
+
+    const perfMetrics = await runCli(
+      ["performance", "--site", SITE_A_ID, "--type", "path", "--metric", "inp", "--limit", "25"],
+      { env },
+    );
+    expect(perfMetrics.exitCode).toBe(0);
+    expect(JSON.parse(perfMetrics.stdout).mode).toBe("metrics");
+    const perfMetricsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/performance/metrics`],
+    );
+    expect(perfMetricsQs.get("type")).toBe("path");
+    expect(perfMetricsQs.get("metric")).toBe("inp");
+    expect(perfMetricsQs.get("limit")).toBe("25");
     expect(
       (await runCli(["performance", "--site", SITE_A_ID, "--type", "country"], { env })).exitCode,
     ).toBe(1);
@@ -1371,9 +1769,16 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
       (await runCli(["errors", "--site", SITE_A_ID, "--limit", "101"], { env })).exitCode,
     ).toBe(1);
     expect((await runCli(["errors", "--site", SITE_A_ID, "--stats"], { env })).exitCode).toBe(0);
-    expect(
-      (await runCli(["errors", "--site", SITE_A_ID, "--values", "release"], { env })).exitCode,
-    ).toBe(0);
+    const errVals = await runCli(
+      ["errors", "--site", SITE_A_ID, "--values", "release", "--search", "v1.4"],
+      { env },
+    );
+    expect(errVals.exitCode).toBe(0);
+    expect(JSON.parse(errVals.stdout).mode).toBe("values");
+    const errValsQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/errors/values`]);
+    expect(errValsQs.get("type")).toBe("release");
+    expect(errValsQs.get("value")).toBe("v1.4");
+    expect(errValsQs.has("timezone")).toBe(false);
     expect(
       (
         await runCli(
@@ -1388,14 +1793,22 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     const revStats = await runCli(["revenue", "--site", SITE_A_ID, "--currency", "usd"], { env });
     expect(revStats.exitCode).toBe(0);
     expect(JSON.parse(revStats.stdout).currency).toBe("USD");
-    expect(
-      (
-        await runCli(
-          ["revenue", "--site", SITE_A_ID, "--currency", "USD", "--type", "country"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
+    const revStatsQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/revenue/stats`]);
+    expect(revStatsQs.get("currency")).toBe("USD");
+    expect(revStatsQs.get("compare")).toBe("prev");
+
+    const revMetrics = await runCli(
+      ["revenue", "--site", SITE_A_ID, "--currency", "USD", "--type", "country"],
+      { env },
+    );
+    expect(revMetrics.exitCode).toBe(0);
+    expect(JSON.parse(revMetrics.stdout).data).toEqual([{ name: "US", value: 3100 }]);
+    const revMetricsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/revenue/metrics`],
+    );
+    expect(revMetricsQs.get("currency")).toBe("USD");
+    expect(revMetricsQs.get("type")).toBe("country");
+
     expect(
       (
         await runCli(
@@ -1404,14 +1817,32 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
         )
       ).exitCode,
     ).toBe(1);
-    expect(
-      (
-        await runCli(
-          ["revenue", "--site", SITE_A_ID, "--currency", "USD", "--sessions"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
+    const revSessions = await runCli(
+      [
+        "revenue",
+        "--site",
+        SITE_A_ID,
+        "--currency",
+        "USD",
+        "--sessions",
+        "--limit",
+        "15",
+        "--page",
+        "2",
+        "--search",
+        "pro",
+      ],
+      { env },
+    );
+    expect(revSessions.exitCode).toBe(0);
+    expect(JSON.parse(revSessions.stdout).mode).toBe("sessions");
+    const revSessionsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/revenue/sessions`],
+    );
+    expect(revSessionsQs.get("currency")).toBe("USD");
+    expect(revSessionsQs.get("page")).toBe("2");
+    expect(revSessionsQs.get("pageSize")).toBe("15");
+    expect(revSessionsQs.get("search")).toBe("pro");
 
     // event-data, session-data, sessions --id --activity, and path-segment traversal block
     expect(
@@ -1432,6 +1863,12 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     );
     expect(edVals.exitCode).toBe(0);
     expect(JSON.parse(edVals.stdout).data[0].value).toBe("pro");
+    const edValsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/event-data/values`],
+    );
+    expect(edValsQs.get("propertyName")).toBe("plan");
+    expect(edValsQs.get("eventName")).toBe("signup");
+    expect(edValsQs.has("timezone")).toBe(false);
     expect(
       (await runCli(["event-data", "--site", SITE_A_ID, "--id", "ev-1"], { env })).exitCode,
     ).toBe(0);
@@ -1439,34 +1876,360 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     expect(
       (await runCli(["session-data", "--site", SITE_A_ID, "--stats"], { env })).exitCode,
     ).toBe(1);
-    expect(
-      (
-        await runCli(
-          ["session-data", "--site", SITE_A_ID, "--stats", "--property", "tier"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
-    expect(
-      (
-        await runCli(
-          ["session-data", "--site", SITE_A_ID, "--values", "--property", "tier"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
-    expect(
-      (
-        await runCli(
-          ["sessions", "--site", SITE_A_ID, "--id", "s1", "--activity"],
-          { env },
-        )
-      ).exitCode,
-    ).toBe(0);
+    const sdStats = await runCli(
+      ["session-data", "--site", SITE_A_ID, "--stats", "--property", "tier"],
+      { env },
+    );
+    expect(sdStats.exitCode).toBe(0);
+    expect(JSON.parse(sdStats.stdout).mode).toBe("stats");
+    const sdStatsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/session-data/stats`],
+    );
+    expect(sdStatsQs.get("propertyName")).toBe("tier");
+    expect(sdStatsQs.get("timezone")).toBe("UTC");
+
+    const sdVals = await runCli(
+      ["session-data", "--site", SITE_A_ID, "--values", "--property", "tier"],
+      { env },
+    );
+    expect(sdVals.exitCode).toBe(0);
+    expect(JSON.parse(sdVals.stdout).mode).toBe("values");
+    const sdValsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/session-data/values`],
+    );
+    expect(sdValsQs.get("propertyName")).toBe("tier");
+    expect(sdValsQs.has("timezone")).toBe(false);
+
+    const sessAct = await runCli(
+      ["sessions", "--site", SITE_A_ID, "--id", "s1", "--activity"],
+      { env },
+    );
+    expect(sessAct.exitCode).toBe(0);
+    expect(JSON.parse(sessAct.stdout).mode).toBe("activity");
+    const sessActQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/sessions/s1/activity`],
+    );
+    expect(sessActQs.has("startAt")).toBe(true);
+    expect(sessActQs.has("endAt")).toBe(true);
+    expect(sessActQs.has("timezone")).toBe(false);
 
     const traversalId = await runCli(["links", "--id", "../admin"], { env });
     expect(traversalId.exitCode).toBe(1);
     expect(JSON.parse(traversalId.stderr).error.code).toBe("INVALID_ARGS");
+
+    const controlCharId = await runCli(["links", "--id", "abc\tdef"], { env });
+    expect(controlCharId.exitCode).toBe(1);
+    expect(JSON.parse(controlCharId.stderr).error.code).toBe("INVALID_ARGS");
+
+    expect([...seenMethods]).toEqual(["GET"]);
+  });
+
+  test("covers remaining event-data, session-data, sessions, goals, funnels, revenue, and errors modes", async () => {
+    const env = authEnv();
+
+    // event-data: list, --stats, --properties, --fields, --events
+    const edList = await runCli(
+      ["event-data", "--site", SITE_A_ID, "--limit", "10", "--page", "2"],
+      { env },
+    );
+    expect(edList.exitCode).toBe(0);
+    const edListOut = JSON.parse(edList.stdout);
+    expect(edListOut.mode).toBe("list");
+    expect(edListOut.data.data[0].id).toBe("ev-1");
+    const edListQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/event-data`]);
+    expect(edListQs.get("page")).toBe("2");
+    expect(edListQs.get("pageSize")).toBe("10");
+    expect(edListQs.has("timezone")).toBe(false);
+
+    const edStats = await runCli(["event-data", "--site", SITE_A_ID, "--stats"], { env });
+    expect(edStats.exitCode).toBe(0);
+    const edStatsOut = JSON.parse(edStats.stdout);
+    expect(edStatsOut.mode).toBe("stats");
+    expect(edStatsOut.data).toEqual({ events: 12, properties: 4, records: 38 });
+    const edStatsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/event-data/stats`],
+    );
+    expect(edStatsQs.has("startAt")).toBe(true);
+    expect(edStatsQs.has("endAt")).toBe(true);
+    expect(edStatsQs.has("timezone")).toBe(false);
+
+    const edProps = await runCli(["event-data", "--site", SITE_A_ID, "--properties"], { env });
+    expect(edProps.exitCode).toBe(0);
+    const edPropsOut = JSON.parse(edProps.stdout);
+    expect(edPropsOut.mode).toBe("properties");
+    expect(edPropsOut.data).toEqual([{ eventName: "signup", propertyName: "plan", total: 19 }]);
+    const edPropsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/event-data/properties`],
+    );
+    expect(edPropsQs.has("startAt")).toBe(true);
+    expect(edPropsQs.has("endAt")).toBe(true);
+    expect(edPropsQs.has("timezone")).toBe(false);
+
+    const edFields = await runCli(
+      ["event-data", "--site", SITE_A_ID, "--fields", "--event", "signup"],
+      { env },
+    );
+    expect(edFields.exitCode).toBe(0);
+    const edFieldsOut = JSON.parse(edFields.stdout);
+    expect(edFieldsOut.mode).toBe("fields");
+    expect(edFieldsOut.event).toBe("signup");
+    expect(edFieldsOut.data).toEqual([
+      { propertyName: "plan", dataType: 1, value: "pro", total: 19 },
+    ]);
+    const edFieldsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/event-data/fields`],
+    );
+    expect(edFieldsQs.get("eventName")).toBe("signup");
+    expect(edFieldsQs.has("event")).toBe(false);
+    expect(edFieldsQs.has("timezone")).toBe(false);
+
+    const edEvents = await runCli(
+      ["event-data", "--site", SITE_A_ID, "--events", "--event", "signup"],
+      { env },
+    );
+    expect(edEvents.exitCode).toBe(0);
+    const edEventsOut = JSON.parse(edEvents.stdout);
+    expect(edEventsOut.mode).toBe("events");
+    expect(edEventsOut.event).toBe("signup");
+    expect(edEventsOut.data).toEqual([
+      { eventName: "signup", propertyName: "plan", dataType: 1, total: 19 },
+    ]);
+    const edEventsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/event-data/events`],
+    );
+    expect(edEventsQs.get("event")).toBe("signup");
+    expect(edEventsQs.has("eventName")).toBe(false);
+    expect(edEventsQs.has("timezone")).toBe(false);
+
+    // session-data: --properties --property tier and default without mode flag
+    const sdProps = await runCli(
+      ["session-data", "--site", SITE_A_ID, "--properties", "--property", "tier"],
+      { env },
+    );
+    expect(sdProps.exitCode).toBe(0);
+    const sdPropsOut = JSON.parse(sdProps.stdout);
+    expect(sdPropsOut.mode).toBe("properties");
+    expect(sdPropsOut.property).toBe("tier");
+    expect(sdPropsOut.data).toEqual([{ propertyName: "tier", total: 6 }]);
+    const sdPropsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/session-data/properties`],
+    );
+    expect(sdPropsQs.get("propertyName")).toBe("tier");
+    expect(sdPropsQs.has("timezone")).toBe(false);
+
+    const sdDefault = await runCli(["session-data", "--site", SITE_A_ID], { env });
+    expect(sdDefault.exitCode).toBe(0);
+    const sdDefaultOut = JSON.parse(sdDefault.stdout);
+    expect(sdDefaultOut.mode).toBe("properties");
+    expect(sdDefaultOut.property).toBeUndefined();
+    expect(sdDefaultOut.data).toEqual([{ propertyName: "tier", total: 6 }]);
+    const sdDefaultQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/session-data/properties`],
+    );
+    expect(sdDefaultQs.has("propertyName")).toBe(false);
+    expect(sdDefaultQs.has("timezone")).toBe(false);
+
+    // sessions: --id s1 and --id s1 --properties
+    const sessDetail = await runCli(["sessions", "--site", SITE_A_ID, "--id", "s1"], { env });
+    expect(sessDetail.exitCode).toBe(0);
+    const sessDetailOut = JSON.parse(sessDetail.stdout);
+    expect(sessDetailOut.mode).toBe("detail");
+    expect(sessDetailOut.sessionId).toBe("s1");
+    expect(sessDetailOut.session).toEqual({ id: "s1", country: "US", visits: 2, views: 5 });
+    expect(lastQueries[`/api/websites/${SITE_A_ID}/sessions/s1`]).toBe("");
+
+    const sessProps = await runCli(
+      ["sessions", "--site", SITE_A_ID, "--id", "s1", "--properties"],
+      { env },
+    );
+    expect(sessProps.exitCode).toBe(0);
+    const sessPropsOut = JSON.parse(sessProps.stdout);
+    expect(sessPropsOut.mode).toBe("properties");
+    expect(sessPropsOut.sessionId).toBe("s1");
+    expect(sessPropsOut.data).toEqual([
+      { dataKey: "tier", dataType: 1, stringValue: "enterprise" },
+    ]);
+    expect(lastQueries[`/api/websites/${SITE_A_ID}/sessions/s1/properties`]).toBe("");
+
+    // goals: --id ... --stats, --summary, --chart --unit day, --definition
+    const goalStats = await runCli(
+      ["goals", "--site", SITE_A_ID, "--id", GOAL_A_ID, "--stats"],
+      { env },
+    );
+    expect(goalStats.exitCode).toBe(0);
+    const goalStatsOut = JSON.parse(goalStats.stdout);
+    expect(goalStatsOut.mode).toBe("stats");
+    expect(goalStatsOut.goalId).toBe(GOAL_A_ID);
+    expect(goalStatsOut.data).toEqual({ num: 15, total: 100 });
+    const goalStatsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/stats`],
+    );
+    expect(goalStatsQs.get("timezone")).toBe("UTC");
+
+    const goalSummary = await runCli(
+      ["goals", "--site", SITE_A_ID, "--id", GOAL_A_ID, "--summary"],
+      { env },
+    );
+    expect(goalSummary.exitCode).toBe(0);
+    const goalSummaryOut = JSON.parse(goalSummary.stdout);
+    expect(goalSummaryOut.mode).toBe("summary");
+    expect(goalSummaryOut.data).toEqual({ num: 15, total: 100, rate: 15 });
+    const goalSummaryQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/summary`],
+    );
+    expect(goalSummaryQs.get("timezone")).toBe("UTC");
+
+    const goalChart = await runCli(
+      ["goals", "--site", SITE_A_ID, "--id", GOAL_A_ID, "--chart", "--unit", "day"],
+      { env },
+    );
+    expect(goalChart.exitCode).toBe(0);
+    const goalChartOut = JSON.parse(goalChart.stdout);
+    expect(goalChartOut.mode).toBe("chart");
+    expect(goalChartOut.unit).toBe("day");
+    expect(goalChartOut.data).toEqual([{ t: "2026-12-10T00:00:00Z", num: 5, total: 30 }]);
+    const goalChartQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}/chart`],
+    );
+    expect(goalChartQs.get("unit")).toBe("day");
+    expect(goalChartQs.get("timezone")).toBe("UTC");
+
+    const goalDef = await runCli(
+      ["goals", "--site", SITE_A_ID, "--id", GOAL_A_ID, "--definition"],
+      { env },
+    );
+    expect(goalDef.exitCode).toBe(0);
+    const goalDefOut = JSON.parse(goalDef.stdout);
+    expect(goalDefOut.mode).toBe("definition");
+    expect(goalDefOut.goal).toEqual({
+      id: GOAL_A_ID,
+      name: "Signup Goal",
+      type: "goal",
+      parameters: { type: "event", value: "signup" },
+    });
+    expect(lastQueries[`/api/websites/${SITE_A_ID}/goals/${GOAL_A_ID}`]).toBe("");
+
+    // funnels: --id ... --stats, --chart --unit day, --breakdown country, --definition
+    const funnelStats = await runCli(
+      ["funnels", "--site", SITE_A_ID, "--id", FUNNEL_A_ID, "--stats"],
+      { env },
+    );
+    expect(funnelStats.exitCode).toBe(0);
+    const funnelStatsOut = JSON.parse(funnelStats.stdout);
+    expect(funnelStatsOut.mode).toBe("stats");
+    expect(funnelStatsOut.funnelId).toBe(FUNNEL_A_ID);
+    expect(funnelStatsOut.data).toEqual([{ type: "path", value: "/", visitors: 100, dropoff: 0 }]);
+    const funnelStatsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/stats`],
+    );
+    expect(funnelStatsQs.get("timezone")).toBe("UTC");
+
+    const funnelChart = await runCli(
+      ["funnels", "--site", SITE_A_ID, "--id", FUNNEL_A_ID, "--chart", "--unit", "day"],
+      { env },
+    );
+    expect(funnelChart.exitCode).toBe(0);
+    const funnelChartOut = JSON.parse(funnelChart.stdout);
+    expect(funnelChartOut.mode).toBe("chart");
+    expect(funnelChartOut.unit).toBe("day");
+    expect(funnelChartOut.data).toEqual([{ t: "2026-12-10T00:00:00Z", rate: 42 }]);
+    const funnelChartQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/chart`],
+    );
+    expect(funnelChartQs.get("unit")).toBe("day");
+    expect(funnelChartQs.get("timezone")).toBe("UTC");
+
+    const funnelBd = await runCli(
+      ["funnels", "--site", SITE_A_ID, "--id", FUNNEL_A_ID, "--breakdown", "country"],
+      { env },
+    );
+    expect(funnelBd.exitCode).toBe(0);
+    const funnelBdOut = JSON.parse(funnelBd.stdout);
+    expect(funnelBdOut.mode).toBe("breakdown");
+    expect(funnelBdOut.field).toBe("country");
+    expect(funnelBdOut.data).toEqual([{ field: "US", visitors: 60, rate: 45 }]);
+    const funnelBdQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}/breakdown`],
+    );
+    expect(funnelBdQs.get("field")).toBe("country");
+    expect(funnelBdQs.get("timezone")).toBe("UTC");
+
+    const funnelDef = await runCli(
+      ["funnels", "--site", SITE_A_ID, "--id", FUNNEL_A_ID, "--definition"],
+      { env },
+    );
+    expect(funnelDef.exitCode).toBe(0);
+    const funnelDefOut = JSON.parse(funnelDef.stdout);
+    expect(funnelDefOut.mode).toBe("definition");
+    expect(funnelDefOut.funnel).toEqual({
+      id: FUNNEL_A_ID,
+      name: "Checkout Funnel",
+      type: "funnel",
+    });
+    expect(lastQueries[`/api/websites/${SITE_A_ID}/funnels/${FUNNEL_A_ID}`]).toBe("");
+
+    // revenue: --currency usd --chart --unit day
+    const revChart = await runCli(
+      ["revenue", "--site", SITE_A_ID, "--currency", "usd", "--chart", "--unit", "day"],
+      { env },
+    );
+    expect(revChart.exitCode).toBe(0);
+    const revChartOut = JSON.parse(revChart.stdout);
+    expect(revChartOut.mode).toBe("chart");
+    expect(revChartOut.currency).toBe("USD");
+    expect(revChartOut.unit).toBe("day");
+    expect(revChartOut.data).toEqual([{ x: "USD", t: "2026-12-10T00:00:00Z", y: 600 }]);
+    const revChartQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/revenue/chart`],
+    );
+    expect(revChartQs.get("currency")).toBe("USD");
+    expect(revChartQs.get("unit")).toBe("day");
+    expect(revChartQs.get("timezone")).toBe("UTC");
+
+    // errors: --issue iss-1 and --issue iss-1 --values browser --search Chrome
+    const errDetail = await runCli(["errors", "--site", SITE_A_ID, "--issue", "iss-1"], { env });
+    expect(errDetail.exitCode).toBe(0);
+    const errDetailOut = JSON.parse(errDetail.stdout);
+    expect(errDetailOut.mode).toBe("issue-detail");
+    expect(errDetailOut.issueId).toBe("iss-1");
+    expect(errDetailOut.issue).toEqual({
+      id: "iss-1",
+      name: "TypeError",
+      message: "x is null",
+      status: "unresolved",
+    });
+    const errDetailQs = new URLSearchParams(lastQueries[`/api/websites/${SITE_A_ID}/errors/iss-1`]);
+    expect(errDetailQs.has("startAt")).toBe(true);
+    expect(errDetailQs.has("endAt")).toBe(true);
+    expect(errDetailQs.has("timezone")).toBe(false);
+
+    const errIssueVals = await runCli(
+      [
+        "errors",
+        "--site",
+        SITE_A_ID,
+        "--issue",
+        "iss-1",
+        "--values",
+        "browser",
+        "--search",
+        "Chrome",
+      ],
+      { env },
+    );
+    expect(errIssueVals.exitCode).toBe(0);
+    const errIssueValsOut = JSON.parse(errIssueVals.stdout);
+    expect(errIssueValsOut.mode).toBe("issue-values");
+    expect(errIssueValsOut.issueId).toBe("iss-1");
+    expect(errIssueValsOut.type).toBe("browser");
+    expect(errIssueValsOut.data).toEqual([{ value: "Chrome", count: 9 }]);
+    const errIssueValsQs = new URLSearchParams(
+      lastQueries[`/api/websites/${SITE_A_ID}/errors/iss-1/values`],
+    );
+    expect(errIssueValsQs.get("type")).toBe("browser");
+    expect(errIssueValsQs.get("value")).toBe("Chrome");
+    expect(errIssueValsQs.has("search")).toBe(false);
+    expect(errIssueValsQs.has("timezone")).toBe(false);
 
     expect([...seenMethods]).toEqual(["GET"]);
   });
@@ -1506,7 +2269,12 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
       { env: cloudEuEnv },
     );
     expect(cloudRaw.exitCode).toBe(0);
+    expect(JSON.parse(cloudRaw.stdout).path).toBe(`/v1/eu/websites/${SITE_A_ID}/retention`);
     expect(lastQueries[`/v1/eu/websites/${SITE_A_ID}/retention`]).toBeDefined();
+
+    const cloudRawUsConflict = await runCli(["raw", "/v1/us/websites"], { env: cloudEuEnv });
+    expect(cloudRawUsConflict.exitCode).toBe(1);
+    expect(JSON.parse(cloudRawUsConflict.stderr).error.code).toBe("INVALID_PATH");
 
     // Out-of-bounds --unit hour over 90d promotes to day and exposes requestedUnit
     const promotedPv = await runCli(
@@ -1523,6 +2291,87 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     expect(rt.exitCode).toBe(0);
     expect(JSON.parse(rt.stdout).timezone).toBe("UTC");
     expect(lastQueries[`/v1/eu/realtime/${SITE_A_ID}`]).toBe("");
+
+    await expect(
+      apiGet({ baseUrl: `${baseUrl}/`, apiKey: TEST_API_KEY, path: "/api/heartbeat" }),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      apiGet({
+        baseUrl: `${baseUrl}/v1/eu/`,
+        apiKey: TEST_API_KEY,
+        path: "/v1/%65%75/heartbeat",
+      }),
+    ).resolves.toEqual({ ok: true });
+
+    expect([...seenMethods]).toEqual(["GET"]);
+  });
+
+  test("realtime defaults to UTC while forwarding and validating explicit --timezone and --param timezone", async () => {
+    const env = authEnv();
+
+    const rtHelp = await runCli(["realtime", "--help"]);
+    expect(rtHelp.exitCode).toBe(0);
+    expect(rtHelp.stdout).toContain("[--timezone <TZ>]");
+    expect(rtHelp.stdout).toContain("UMAMI_TIMEZONE");
+    expect(rtHelp.stdout).toContain("createdAt");
+
+    const rtFlag = await runCli(
+      ["realtime", "--site", SITE_A_ID, "--timezone", "Europe/Istanbul"],
+      { env },
+    );
+    expect(rtFlag.exitCode).toBe(0);
+    expect(JSON.parse(rtFlag.stdout).timezone).toBe("Europe/Istanbul");
+    expect(lastQueries[`/api/realtime/${SITE_A_ID}`]).toBe("?timezone=Europe%2FIstanbul");
+
+    const rtPadded = await runCli(
+      ["realtime", "--site", SITE_A_ID, "--timezone", "  Europe/Istanbul  "],
+      { env },
+    );
+    expect(rtPadded.exitCode).toBe(0);
+    expect(JSON.parse(rtPadded.stdout).timezone).toBe("Europe/Istanbul");
+    expect(lastQueries[`/api/realtime/${SITE_A_ID}`]).toBe("?timezone=Europe%2FIstanbul");
+
+    const rtParam = await runCli(
+      ["realtime", "--site", SITE_A_ID, "--param", "timezone=America/New_York"],
+      { env },
+    );
+    expect(rtParam.exitCode).toBe(0);
+    expect(JSON.parse(rtParam.stdout).timezone).toBe("America/New_York");
+    expect(lastQueries[`/api/realtime/${SITE_A_ID}`]).toBe("?timezone=America%2FNew_York");
+
+    const rtPrecedence = await runCli(
+      [
+        "realtime",
+        "--site",
+        SITE_A_ID,
+        "--timezone",
+        "Europe/Istanbul",
+        "--param",
+        "timezone=America/New_York",
+      ],
+      { env },
+    );
+    expect(rtPrecedence.exitCode).toBe(0);
+    expect(JSON.parse(rtPrecedence.stdout).timezone).toBe("America/New_York");
+    expect(lastQueries[`/api/realtime/${SITE_A_ID}`]).toBe("?timezone=America%2FNew_York");
+
+    const rtDefaultIgnoresEnv = await runCli(["realtime", "--site", SITE_A_ID], {
+      env: { ...env, UMAMI_TIMEZONE: "Europe/Istanbul" },
+    });
+    expect(rtDefaultIgnoresEnv.exitCode).toBe(0);
+    expect(JSON.parse(rtDefaultIgnoresEnv.stdout).timezone).toBe("UTC");
+    expect(lastQueries[`/api/realtime/${SITE_A_ID}`]).toBe("");
+
+    for (const args of [
+      ["realtime", "--site", SITE_A_ID, "--timezone", "Not/AZone"],
+      ["realtime", "--site", SITE_A_ID, "--param", "timezone=Not/AZone"],
+      ["realtime", "--site", SITE_A_ID, "--timezone", ""],
+      ["realtime", "--site", SITE_A_ID, "--param", "timezone="],
+    ]) {
+      const badTz = await runCli(args, { env });
+      expect(badTz.exitCode).toBe(1);
+      expect(JSON.parse(badTz.stderr).error.code).toBe("INVALID_TIMEZONE");
+    }
 
     expect([...seenMethods]).toEqual(["GET"]);
   });

@@ -30,6 +30,7 @@ import {
   CliError,
   EXIT_ERROR,
   EXIT_OK,
+  mergeStoredConfig,
   redactSecret,
   requireCredentials,
   resolveConfig,
@@ -496,18 +497,43 @@ async function promptMasked(question: string): Promise<string> {
     stdin.resume();
 
     let value = "";
+    let settled = false;
     const cleanup = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       stdin.removeListener("data", onData);
+      stdin.removeListener("end", onEnd);
+      stdin.removeListener("error", onError);
       if (stdin.isTTY && typeof stdin.setRawMode === "function") {
         stdin.setRawMode(Boolean(wasRaw));
       }
       stdin.pause();
     };
 
+    const onEnd = () => {
+      if (settled) {
+        return;
+      }
+      cleanup();
+      process.stderr.write("\n");
+      reject(new CliError("Interactive setup cancelled: input stream closed.", { code: "CANCELLED" }));
+    };
+
+    const onError = (err: Error) => {
+      if (settled) {
+        return;
+      }
+      cleanup();
+      process.stderr.write("\n");
+      reject(new CliError(`Failed to read API key: ${err.message}`, { code: "STDIN_ERROR" }));
+    };
+
     const onData = (buf: Buffer) => {
       const text = buf.toString("utf8");
       for (const ch of text) {
-        if (ch === "\u0003") {
+        if (ch === "\u0003" || ch === "\u0004") {
           cleanup();
           process.stderr.write("\n");
           reject(new CliError("Interactive setup cancelled by user.", { code: "CANCELLED" }));
@@ -534,6 +560,8 @@ async function promptMasked(question: string): Promise<string> {
     };
 
     stdin.on("data", onData);
+    stdin.once("end", onEnd);
+    stdin.once("error", onError);
   });
 }
 
@@ -716,10 +744,12 @@ async function handleConfig(args: string[], secretRef: { value?: string }): Prom
       );
     }
 
-    const current = resolveConfig();
-    const effectiveUrl = resolvedUrl ?? current.url;
-    const effectiveKey = resolvedKey ?? current.key;
-    secretRef.value = effectiveKey;
+    const { merged: candidate } = mergeStoredConfig({
+      url: resolvedUrl,
+      key: resolvedKey,
+      timezone: resolvedTz,
+    });
+    secretRef.value = candidate.key;
 
     let verification:
       | {
@@ -728,8 +758,8 @@ async function handleConfig(args: string[], secretRef: { value?: string }): Prom
         }
       | undefined;
 
-    if (!skipVerify && effectiveUrl && effectiveKey) {
-      verification = await verifyConnection(effectiveUrl, effectiveKey, timeoutMs);
+    if (!skipVerify && candidate.url && candidate.key) {
+      verification = await verifyConnection(candidate.url, candidate.key, timeoutMs);
     }
 
     const saved = saveConfig({

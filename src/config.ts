@@ -193,7 +193,7 @@ export function validateBaseUrl(rawUrl: string): string {
       code: "INVALID_URL",
     });
   }
-  if (parsed.search || parsed.hash) {
+  if (parsed.search || parsed.hash || trimmed.includes("?") || trimmed.includes("#")) {
     throw new CliError("UMAMI_URL must not contain a query string or fragment.", {
       code: "INVALID_URL",
     });
@@ -232,7 +232,7 @@ export function validateBaseUrl(rawUrl: string): string {
     );
   }
 
-  if (cleanPath === "/api" || cleanPath.endsWith("/api")) {
+  if (lowerPath === "/api" || lowerPath.endsWith("/api")) {
     throw new CliError(
       "UMAMI_URL should be the instance root URL without a trailing '/api' path (for example https://analytics.example.com).",
       { code: "INVALID_URL" },
@@ -450,9 +450,9 @@ export function requireCredentials(config: ResolvedConfig): {
   };
 }
 
-export function saveConfig(
+export function mergeStoredConfig(
   update: StoredConfig,
-): { filePath: string; saved: { url?: string; keyConfigured: boolean; timezone?: string } } {
+): { configRoot: string; configFile: string; merged: StoredConfig } {
   const { configRoot, configFile } = getConfigLocations();
   const existing = readConfigFileSafe(configFile);
 
@@ -473,6 +473,14 @@ export function saveConfig(
   if (update.timezone !== undefined) {
     merged.timezone = validateTimezoneName(update.timezone);
   }
+
+  return { configRoot, configFile, merged };
+}
+
+export function saveConfig(
+  update: StoredConfig,
+): { filePath: string; saved: { url?: string; keyConfigured: boolean; timezone?: string } } {
+  const { configRoot, configFile, merged } = mergeStoredConfig(update);
 
   const targetDir = dirname(configFile);
   mkdirSync(targetDir, { recursive: true, mode: 0o700 });
@@ -534,10 +542,14 @@ export function saveConfig(
 
 export function clearConfig(): { removed: boolean; filePath: string } {
   const { configRoot, configFile } = getConfigLocations();
-  if (!existsSync(configFile)) {
-    return { removed: false, filePath: configFile };
+  try {
+    unlinkSync(configFile);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return { removed: false, filePath: configFile };
+    }
+    throw error;
   }
-  unlinkSync(configFile);
   if (dirname(configFile) === configRoot) {
     try {
       rmdirSync(configRoot);
@@ -569,10 +581,14 @@ export function sanitizeOutputValue(value: unknown, secret?: string): unknown {
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
+      const safeKey =
+        secret && secret.length > 0 && k.includes(secret)
+          ? k.split(secret).join("[REDACTED]")
+          : k;
       if (SENSITIVE_FIELD_KEYS.has(k) && typeof v === "string" && v.length > 0) {
-        out[k] = "[REDACTED]";
+        out[safeKey] = "[REDACTED]";
       } else {
-        out[k] = sanitizeOutputValue(v, secret);
+        out[safeKey] = sanitizeOutputValue(v, secret);
       }
     }
     return out;

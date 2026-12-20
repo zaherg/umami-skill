@@ -161,6 +161,7 @@ export function parseExtraParams(
   options: { raw?: boolean } = {},
 ): Record<string, string> {
   const params: Record<string, string> = {};
+  const bareFilters: Array<[string, string]> = [];
   const filterCounts: Record<string, number> = {};
   for (const item of items) {
     const idx = item.indexOf("=");
@@ -193,18 +194,21 @@ export function parseExtraParams(
     }
     const value = item.slice(idx + 1);
     if (FILTER_COLUMN_SET.has(key)) {
-      const count = filterCounts[key] ?? 0;
-      filterCounts[key] = count + 1;
-      let targetKey = count === 0 ? key : `${key}${count}`;
-      let suffix = count === 0 ? 1 : count;
-      while (targetKey in params) {
-        targetKey = `${key}${suffix}`;
-        suffix += 1;
-      }
-      params[targetKey] = value;
+      bareFilters.push([key, value]);
     } else {
       params[key] = value;
     }
+  }
+  for (const [key, value] of bareFilters) {
+    const count = filterCounts[key] ?? 0;
+    filterCounts[key] = count + 1;
+    let targetKey = count === 0 ? key : `${key}${count}`;
+    let suffix = count === 0 ? 1 : count;
+    while (Object.hasOwn(params, targetKey)) {
+      targetKey = `${key}${suffix}`;
+      suffix += 1;
+    }
+    params[targetKey] = value;
   }
   return params;
 }
@@ -529,16 +533,27 @@ export async function mapWithConcurrency<T, R>(
   limit: number,
   fn: (item: T) => Promise<R>,
 ): Promise<R[]> {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new CliError(`Concurrency limit must be a positive integer, got ${limit}.`, {
+      code: "INVALID_ARGS",
+    });
+  }
   const results = new Array<R>(items.length);
   let nextIndex = 0;
+  let failed = false;
   const workerCount = Math.min(limit, items.length);
 
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (nextIndex < items.length) {
+      while (!failed && nextIndex < items.length) {
         const current = nextIndex;
         nextIndex += 1;
-        results[current] = await fn(items[current]!);
+        try {
+          results[current] = await fn(items[current]!);
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
       }
     }),
   );
@@ -935,15 +950,24 @@ export async function resolveSite(options: {
   const lower = ident.toLowerCase();
   const normIdent = normalizeDomain(ident);
 
-  const matches = websites.filter((w) => {
-    const domain = w.domain.trim().toLowerCase();
-    const name = w.name.trim().toLowerCase();
-    return (
-      domain === lower ||
-      (normIdent !== "" && normalizeDomain(domain) === normIdent) ||
-      name === lower
-    );
-  });
+  const exactDomainMatches = websites.filter(
+    (w) => w.domain.trim().toLowerCase() === lower,
+  );
+  const exactNameMatches =
+    exactDomainMatches.length > 0
+      ? []
+      : websites.filter((w) => w.name.trim().toLowerCase() === lower);
+  const normalizedMatches =
+    exactDomainMatches.length > 0 || exactNameMatches.length > 0 || normIdent === ""
+      ? []
+      : websites.filter((w) => normalizeDomain(w.domain) === normIdent);
+
+  const matches =
+    exactDomainMatches.length > 0
+      ? exactDomainMatches
+      : exactNameMatches.length > 0
+        ? exactNameMatches
+        : normalizedMatches;
 
   if (matches.length === 1) {
     return matches[0]!;

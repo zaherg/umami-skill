@@ -172,12 +172,30 @@ export function zonedTimeToUtcMs(
     );
   }
   const firstOffset = timeZoneOffsetMs(probe, timeZone);
-  let ts = utcGuess - firstOffset;
-  const secondOffset = timeZoneOffsetMs(new Date(ts), timeZone);
-  if (secondOffset !== firstOffset) {
-    ts = utcGuess - secondOffset;
+  const ts1 = utcGuess - firstOffset;
+  const secondOffset = timeZoneOffsetMs(new Date(ts1), timeZone);
+  if (secondOffset === firstOffset) {
+    return ts1;
   }
-  return ts;
+  const ts2 = utcGuess - secondOffset;
+  const thirdOffset = timeZoneOffsetMs(new Date(ts2), timeZone);
+  if (thirdOffset === secondOffset) {
+    return ts2;
+  }
+  // Spring-forward gap: wall-clock time does not exist.
+  // Map monotonically to the exact first valid instant after the gap.
+  let lo = Math.floor(Math.min(ts1, ts2) / 1000) * 1000;
+  let hi = Math.ceil(Math.max(ts1, ts2) / 1000) * 1000;
+  const preOffset = timeZoneOffsetMs(new Date(lo), timeZone);
+  while (hi - lo > 1000) {
+    const mid = Math.floor((lo + hi) / 2000) * 1000;
+    if (timeZoneOffsetMs(new Date(mid), timeZone) === preOffset) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return hi;
 }
 
 function shiftCalendarDays(
@@ -245,7 +263,46 @@ export function parseTimestamp(value: string, timeZone: string, isEnd: boolean):
 
   let moment: number;
   if (/(?:z|[+-]\d{2}:?\d{2})$/i.test(text)) {
-    moment = Date.parse(text);
+    const iso =
+      /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:(Z)|([+-])(\d{2}):?(\d{2}))$/i.exec(
+        text,
+      );
+    if (!iso) {
+      throw new CliError(
+        `Invalid date '${value}'. Use YYYY-MM-DD, ISO 8601 (YYYY-MM-DDTHH:mm:ssZ), 10-digit Unix seconds, or 13-digit Unix milliseconds.`,
+        { code: "INVALID_DATE" },
+      );
+    }
+    const year = validateDateParts(Number(iso[1]), 1, 9999, "Year");
+    const month = validateDateParts(Number(iso[2]), 1, 12, "Month");
+    const day = validateDateParts(Number(iso[3]), 1, 31, "Day");
+    const hour = validateDateParts(Number(iso[4]), 0, 23, "Hour");
+    const minute = validateDateParts(Number(iso[5]), 0, 59, "Minute");
+    const second = validateDateParts(Number(iso[6] ?? "0"), 0, 59, "Second");
+    const ms = Number((iso[7] ?? "0").slice(0, 3).padEnd(3, "0"));
+    const utcBase = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+    const probe = new Date(utcBase);
+    if (
+      probe.getUTCFullYear() !== year ||
+      probe.getUTCMonth() !== month - 1 ||
+      probe.getUTCDate() !== day ||
+      probe.getUTCHours() !== hour ||
+      probe.getUTCMinutes() !== minute ||
+      probe.getUTCSeconds() !== second
+    ) {
+      throw new CliError(
+        `Invalid calendar date '${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}'.`,
+        { code: "INVALID_DATE" },
+      );
+    }
+    let offsetMs = 0;
+    if (!iso[8]) {
+      const sign = iso[9] === "-" ? -1 : 1;
+      const offHours = validateDateParts(Number(iso[10]), 0, 23, "Offset hour");
+      const offMinutes = validateDateParts(Number(iso[11]), 0, 59, "Offset minute");
+      offsetMs = sign * (offHours * 60 + offMinutes) * 60_000;
+    }
+    moment = utcBase - offsetMs;
   } else {
     const local =
       /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(
@@ -285,18 +342,30 @@ export function resolvePeriodRange(
   timeZone: string,
   now = new Date(),
 ): { startAt: number; endAt: number } {
+  const validTimeZone = validateTimezoneName(timeZone);
   const nowMs = now.getTime();
-  const z = getZonedParts(now, timeZone);
+  if (!Number.isFinite(nowMs)) {
+    throw new CliError("Reference date must be a valid Date.", {
+      code: "INVALID_DATE",
+    });
+  }
+  if (!PERIOD_SET.has(period)) {
+    throw new CliError(
+      `Unsupported period '${period}'. Supported values: ${PERIODS.join(", ")}.`,
+      { code: "INVALID_PERIOD" },
+    );
+  }
+  const z = getZonedParts(now, validTimeZone);
   const hourMs = 3_600_000;
   const dayMs = 86_400_000;
 
   const endOfToday = () =>
-    zonedTimeToUtcMs(z.year, z.month, z.day, 23, 59, 59, 999, timeZone);
+    zonedTimeToUtcMs(z.year, z.month, z.day, 23, 59, 59, 999, validTimeZone);
 
   const calendarDaysBack = (days: number) => {
     const start = shiftCalendarDays(z.year, z.month, z.day, -days);
     return {
-      startAt: zonedTimeToUtcMs(start.year, start.month, start.day, 0, 0, 0, 0, timeZone),
+      startAt: zonedTimeToUtcMs(start.year, start.month, start.day, 0, 0, 0, 0, validTimeZone),
       endAt: endOfToday(),
     };
   };
@@ -305,8 +374,8 @@ export function resolvePeriodRange(
     const start = shiftCalendarMonths(z.year, z.month, -months);
     const lastDay = daysInMonth(z.year, z.month);
     return {
-      startAt: zonedTimeToUtcMs(start.year, start.month, 1, 0, 0, 0, 0, timeZone),
-      endAt: zonedTimeToUtcMs(z.year, z.month, lastDay, 23, 59, 59, 999, timeZone),
+      startAt: zonedTimeToUtcMs(start.year, start.month, 1, 0, 0, 0, 0, validTimeZone),
+      endAt: zonedTimeToUtcMs(z.year, z.month, lastDay, 23, 59, 59, 999, validTimeZone),
     };
   };
 
@@ -323,8 +392,10 @@ export function resolvePeriodRange(
 
     // Dashboard calendar-aligned periods (Umami parseDateRange)
     case "24hour": {
-      const hourStart = zonedTimeToUtcMs(z.year, z.month, z.day, z.hour, 0, 0, 0, timeZone);
-      const hourEnd = zonedTimeToUtcMs(z.year, z.month, z.day, z.hour, 59, 59, 999, timeZone);
+      const subSecondMs = ((nowMs % 1000) + 1000) % 1000;
+      const subHourMs = (z.minute * 60 + z.second) * 1000 + subSecondMs;
+      const hourStart = nowMs - subHourMs;
+      const hourEnd = hourStart + hourMs - 1;
       return { startAt: hourStart - 24 * hourMs, endAt: hourEnd };
     }
     case "today":
@@ -333,8 +404,8 @@ export function resolvePeriodRange(
     case "yesterday": {
       const prev = shiftCalendarDays(z.year, z.month, z.day, -1);
       return {
-        startAt: zonedTimeToUtcMs(prev.year, prev.month, prev.day, 0, 0, 0, 0, timeZone),
-        endAt: zonedTimeToUtcMs(prev.year, prev.month, prev.day, 23, 59, 59, 999, timeZone),
+        startAt: zonedTimeToUtcMs(prev.year, prev.month, prev.day, 0, 0, 0, 0, validTimeZone),
+        endAt: zonedTimeToUtcMs(prev.year, prev.month, prev.day, 23, 59, 59, 999, validTimeZone),
       };
     }
     case "0week": {
@@ -349,7 +420,7 @@ export function resolvePeriodRange(
           0,
           0,
           0,
-          timeZone,
+          validTimeZone,
         ),
         endAt: zonedTimeToUtcMs(
           weekEnd.year,
@@ -359,7 +430,7 @@ export function resolvePeriodRange(
           59,
           59,
           999,
-          timeZone,
+          validTimeZone,
         ),
       };
     }
@@ -380,13 +451,13 @@ export function resolvePeriodRange(
       return calendarMonthsBack(12);
     case "0year":
       return {
-        startAt: zonedTimeToUtcMs(z.year, 1, 1, 0, 0, 0, 0, timeZone),
-        endAt: zonedTimeToUtcMs(z.year, 12, 31, 23, 59, 59, 999, timeZone),
+        startAt: zonedTimeToUtcMs(z.year, 1, 1, 0, 0, 0, 0, validTimeZone),
+        endAt: zonedTimeToUtcMs(z.year, 12, 31, 23, 59, 59, 999, validTimeZone),
       };
     case "all":
       // Matches Umami's DEFAULT_RESET_DATE ('2000-01-01') when no site daterange is queried.
       return {
-        startAt: Date.UTC(2000, 0, 1, 0, 0, 0, 0),
+        startAt: Math.min(Date.UTC(2000, 0, 1, 0, 0, 0, 0), nowMs),
         endAt: nowMs,
       };
     default:

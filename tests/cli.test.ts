@@ -7,12 +7,15 @@ import {
   apiGet,
   extractActiveCount,
   FILTER_COLUMN_NAMES,
+  mapWithConcurrency,
   normalizeStats,
   parseExtraParams,
   resolveRequestPath,
+  resolveSite,
   validateApiPath,
 } from "../src/client.ts";
 import {
+  clearConfig,
   CliError,
   isUmamiCloudUrl,
   redactSecret,
@@ -23,6 +26,7 @@ import {
 import {
   parseTimestamp,
   resolveDateRange,
+  resolvePeriodRange,
   resolveTimeUnit,
   resolveTimeUnitInfo,
 } from "../src/dates.ts";
@@ -130,7 +134,13 @@ describe("validation and security helpers", () => {
       /credentials/i,
     );
     expect(() => validateBaseUrl("https://analytics.example.com/api")).toThrow(/\/api/i);
+    expect(() => validateBaseUrl("https://analytics.example.com/API")).toThrow(/\/api/i);
+    expect(() => validateBaseUrl("https://analytics.example.com/umami/Api")).toThrow(/\/api/i);
     expect(() => validateBaseUrl("https://analytics.example.com?x=1")).toThrow(/query/i);
+    expect(() => validateBaseUrl("https://analytics.example.com?")).toThrow(/query/i);
+    expect(() => validateBaseUrl("https://analytics.example.com#")).toThrow(/fragment/i);
+    expect(() => validateBaseUrl("https://analytics.example.com/umami?")).toThrow(/query/i);
+    expect(() => validateBaseUrl("https://analytics.example.com/umami#")).toThrow(/fragment/i);
     expect(() => validateBaseUrl("ftp://analytics.example.com")).toThrow(/http/i);
   });
 
@@ -392,6 +402,12 @@ describe("validation and security helpers", () => {
       match: "all",
     });
 
+    expect(parseExtraParams(["path=a", "path=b", "path1=c"])).toEqual({
+      path1: "c",
+      path: "a",
+      path2: "b",
+    });
+
     expect(() => parseExtraParams(["entry=/pricing"])).toThrow(/--param path=/);
     expect(() => parseExtraParams(["entry1=/pricing"])).toThrow(/--param path=/);
     expect(() => parseExtraParams(["exit=/checkout"])).toThrow(/--param path=/);
@@ -434,6 +450,7 @@ describe("validation and security helpers", () => {
           token: "eyJhbGciOiJIUzI1NiJ9.share.jwt",
           accessCode: null,
         },
+        [TEST_API_KEY]: "echoed",
       },
       TEST_API_KEY,
     ) as Record<string, unknown>;
@@ -445,6 +462,8 @@ describe("validation and security helpers", () => {
     expect(cleaned.x).toBe("token");
     expect(cleaned.dataKey).toBe("accessCode");
     expect(cleaned.propertyName).toBe("authKey");
+    expect(cleaned[TEST_API_KEY]).toBeUndefined();
+    expect(cleaned["[REDACTED]"]).toBe("echoed");
     const nested = cleaned.nested as Record<string, unknown>;
     expect(nested.note).toBe("saw [REDACTED]");
     expect(nested.token).toBe("[REDACTED]");
@@ -483,6 +502,98 @@ describe("validation and security helpers", () => {
     expect(() => normalizeStats(null)).toThrow(/Unexpected response shape/);
     expect(extractActiveCount({ visitors: 9 })).toBe(9);
     expect(() => extractActiveCount({ unexpected: true })).toThrow(/Unexpected response shape/);
+  });
+
+  test("clearConfig returns removed false cleanly when file does not exist", () => {
+    const dir = mkdtempSync(join(tmpdir(), "umami-clear-missing-"));
+    const prev = process.env.UMAMI_CONFIG_PATH;
+    process.env.UMAMI_CONFIG_PATH = join(dir, "config.json");
+    try {
+      expect(clearConfig()).toEqual({
+        removed: false,
+        filePath: join(dir, "config.json"),
+      });
+    } finally {
+      if (prev === undefined) {
+        delete process.env.UMAMI_CONFIG_PATH;
+      } else {
+        process.env.UMAMI_CONFIG_PATH = prev;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("mapWithConcurrency rejects invalid limits and stops claiming new items after rejection", async () => {
+    for (const badLimit of [0, -1, 1.5, Number.NaN]) {
+      let caught: unknown;
+      try {
+        await mapWithConcurrency([1, 2], badLimit, async (x) => x + 1);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      expect((caught as CliError).code).toBe("INVALID_ARGS");
+    }
+
+    const started: number[] = [];
+    let releaseItem1!: () => void;
+    const item1Gate = new Promise<void>((res) => {
+      releaseItem1 = res;
+    });
+
+    await expect(
+      mapWithConcurrency([0, 1, 2], 2, async (item) => {
+        started.push(item);
+        if (item === 0) {
+          throw new Error("boom");
+        }
+        if (item === 1) {
+          await item1Gate;
+        }
+        return item;
+      }),
+    ).rejects.toThrow("boom");
+
+    releaseItem1();
+    await new Promise((res) => setTimeout(res, 10));
+    expect(started).toEqual([0, 1]);
+  });
+
+  test("resolveSite prefers exact domain matches over normalized matches", async () => {
+    const mock = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch() {
+        return Response.json({
+          data: [
+            { id: SITE_A_ID, name: "Apex", domain: "example.com" },
+            { id: SITE_B_ID, name: "WWW", domain: "www.example.com" },
+            { id: SITE_FORBIDDEN_ID, name: "Blog", domain: "example.com/blog" },
+          ],
+          count: 3,
+          page: 1,
+          pageSize: 100,
+        });
+      },
+    });
+    try {
+      const mockUrl = `http://127.0.0.1:${mock.port}`;
+      const apex = await resolveSite({
+        baseUrl: mockUrl,
+        apiKey: TEST_API_KEY,
+        identifier: "example.com",
+      });
+      expect(apex.id).toBe(SITE_A_ID);
+
+      const www = await resolveSite({
+        baseUrl: mockUrl,
+        apiKey: TEST_API_KEY,
+        identifier: "www.example.com",
+      });
+      expect(www.id).toBe(SITE_B_ID);
+    } finally {
+      mock.stop(true);
+    }
   });
 });
 
@@ -541,6 +652,67 @@ describe("date range and timezone math", () => {
     expect(() =>
       resolveDateRange({ start: "2026-02-30", end: "2026-03-01", timezone: "UTC" }),
     ).toThrow(/Invalid calendar date/i);
+
+    // Invalid timezone/now throw CliError rather than raw RangeError.
+    let badTzErr: unknown;
+    try {
+      resolvePeriodRange("7d", "Not/AZone");
+    } catch (error) {
+      badTzErr = error;
+    }
+    expect(badTzErr).toBeInstanceOf(CliError);
+    expect((badTzErr as CliError).code).toBe("INVALID_TIMEZONE");
+
+    let badNowErr: unknown;
+    try {
+      resolvePeriodRange("7d", "UTC", new Date("Invalid Date"));
+    } catch (error) {
+      badNowErr = error;
+    }
+    expect(badNowErr).toBeInstanceOf(CliError);
+    expect((badNowErr as CliError).code).toBe("INVALID_DATE");
+
+    // Pre-2000 "all" clamps startAt to nowMs so startAt <= endAt.
+    expect(resolvePeriodRange("all", "UTC", new Date("1970-01-01T00:00:00.000Z"))).toEqual({
+      startAt: 0,
+      endAt: 0,
+    });
+
+    // DST fall-back repeated hour: 24hour window contains nowMs.
+    const nyFall = new Date("2026-11-01T06:30:00.000Z");
+    const ny24 = resolvePeriodRange("24hour", "America/New_York", nyFall);
+    expect(ny24.startAt).toBeLessThanOrEqual(nyFall.getTime());
+    expect(nyFall.getTime()).toBeLessThanOrEqual(ny24.endAt);
+
+    // Midnight spring-forward: yesterday and today stay strictly disjoint and contiguous.
+    const havNow = new Date("2026-03-08T12:00:00.000Z");
+    const havYest = resolvePeriodRange("yesterday", "America/Havana", havNow);
+    const havToday = resolvePeriodRange("today", "America/Havana", havNow);
+    expect(havYest.endAt).toBeLessThan(havToday.startAt);
+    expect(havYest.endAt + 1).toBe(havToday.startAt);
+
+    // Spring-forward gap: wall-clock timestamps remain monotonic.
+    const tBeforeGap = parseTimestamp("2026-03-08T01:45:00", "America/New_York", false);
+    const tInGap = parseTimestamp("2026-03-08T02:30:00", "America/New_York", true);
+    const tAfterGap = parseTimestamp("2026-03-08T03:15:00", "America/New_York", true);
+    expect(tBeforeGap).toBeLessThanOrEqual(tInGap);
+    expect(tInGap).toBeLessThanOrEqual(tAfterGap);
+
+    // Invalid calendar dates with Z/offset are rejected consistently, valid ISO still parses.
+    let feb30Err: unknown;
+    try {
+      parseTimestamp("2026-02-30T00:00:00Z", "UTC", false);
+    } catch (error) {
+      feb30Err = error;
+    }
+    expect(feb30Err).toBeInstanceOf(CliError);
+    expect((feb30Err as CliError).code).toBe("INVALID_DATE");
+    expect(parseTimestamp("2026-12-01T03:00:00+03:00", "UTC", false)).toBe(
+      Date.UTC(2026, 11, 1, 0, 0, 0, 0),
+    );
+    expect(parseTimestamp("2026-12-01T00:00:00.5Z", "UTC", false)).toBe(
+      Date.UTC(2026, 11, 1, 0, 0, 0, 500),
+    );
   });
 
   test("enforces Umami 60-minute unit ceiling and promotes out-of-bounds explicit units", () => {
@@ -1301,6 +1473,29 @@ describe("bundled skills/umami/bin/umami.mjs CLI behavior (under Node.js)", () =
     });
     expect(corruptWithoutEnv.exitCode).toBe(2);
     expect(JSON.parse(corruptWithoutEnv.stderr).error.code).toBe("INVALID_CONFIG_FILE");
+
+    // config set verifies candidate disk state only, never an env UMAMI_KEY override.
+    const envOnlyDir = join(tempRoot, "env-only-set");
+    const envOnlySet = await runCli(["config", "set", "--url", baseUrl], {
+      env: { UMAMI_CONFIG_PATH: envOnlyDir, UMAMI_KEY: TEST_API_KEY },
+    });
+    expect(envOnlySet.exitCode).toBe(0);
+    const envOnlyJson = JSON.parse(envOnlySet.stdout);
+    expect(envOnlyJson.keyConfigured).toBe(false);
+    expect(envOnlyJson.verified).toBe(false);
+
+    const mismatchDir = join(tempRoot, "mismatch-set");
+    mkdirSync(mismatchDir, { recursive: true });
+    writeFileSync(
+      join(mismatchDir, "config.json"),
+      JSON.stringify({ url: baseUrl, key: "umami_invalid_disk_key_000" }),
+      { mode: 0o600 },
+    );
+    const mismatchSet = await runCli(["config", "set", "--url", baseUrl], {
+      env: { UMAMI_CONFIG_PATH: mismatchDir, UMAMI_KEY: TEST_API_KEY },
+    });
+    expect(mismatchSet.exitCode).toBe(2);
+    expect(JSON.parse(mismatchSet.stderr).error.code).toBe("UNAUTHORIZED");
   });
 
   test("--key-stdin times out cleanly on an unclosed pipe and non-TTY config init fails immediately", async () => {

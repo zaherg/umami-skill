@@ -16,11 +16,11 @@ Run `node <skill-dir>/bin/umami.mjs raw --help` before calling custom endpoints.
 ## Authentication, Base URLs, and Guardrails
 
 - Both self-hosted Umami v3 API keys (`umami_...`, or session JWTs) and Umami Cloud API keys (`api_...`, Pro plan and above) authenticate via `Authorization: Bearer <UMAMI_KEY>`.
-- Self-hosted requests target `<UMAMI_URL>/api/...`; Umami Cloud requests target `https://api.umami.is/v1/...` (or regional `https://api.umami.is/v1/us/...` and `https://api.umami.is/v1/eu/...`). On Umami Cloud, `raw` accepts either `/api/...` or `/v1/...` paths and maps them automatically without double-prefixing.
-- Umami Cloud enforces 50 API calls per 15 seconds per API key without returning rate-limit headers, and requires `UMAMI_KEY` on all `/v1/*` requests (returning HTTP 400 when omitted).
-- Umami blocks API keys from `/api/auth`, `/api/me/password`, `/api/me/api-keys`, `/api/2fa`, `/api/users`, and `/api/admin`; the CLI enforces the same blocklist client-side across both `/api/*` and `/v1/*`.
+- Self-hosted requests target `<UMAMI_URL>/api/...`, and Umami Cloud requests target `https://api.umami.is/v1/...` (or regional `https://api.umami.is/v1/us/...` and `https://api.umami.is/v1/eu/...`). On Umami Cloud, `raw` accepts either `/api/...` or `/v1/...` paths and maps them automatically without double-prefixing.
+- Umami Cloud enforces 50 API calls per 15 seconds per API key without rate-limit headers, and requires `UMAMI_KEY` on all `/v1/*` requests (returning HTTP 400 when omitted).
+- Umami blocks API keys from `/api/auth`, `/api/me/password`, `/api/me/api-keys`, `/api/2fa`, `/api/users`, and `/api/admin`. The CLI enforces the same blocklist client-side across both `/api/*` and `/v1/*`.
 - `GET /api/heartbeat` checks availability (`{ "ok": true }`).
-- `GET /api/me` returns the authenticated user and auth type (the CLI automatically redacts `token`, `authKey`, and team `accessCode` fields).
+- `GET /api/me` returns the authenticated user and auth type. The CLI redacts `token`, `authKey`, and team `accessCode` fields.
 
 ## Filter Parameters, Operators, and Property Filters
 
@@ -48,10 +48,10 @@ Prefix the filter value with `<operator>.` (unprefixed values default to `eq`):
 | Does not contain | `dnc.` | `--param path=dnc./draft` |
 | Regex match | `re.` | `--param referrer=re.google\|bing` |
 | Regex non-match | `nre.` | `--param path=nre.^/internal` |
-| Value is set / not set | `s.` / `ns.` | `--param utmCampaign=s.1` / `--param tag=ns.1` |
-| Boolean true / false | `t.` / `f.` | `--param handled=t.1` |
-| Greater / less than | `gt.` / `lt.` / `gte.` / `lte.` | `--param amount=gte.100` |
-| Date before / after | `bf.` / `af.` | `--param created=af.2026-01-01` |
+| Value is set or not set | `s.` or `ns.` | `--param utmCampaign=s.1` or `--param tag=ns.1` |
+| Boolean true or false | `t.` or `f.` | `--param handled=t.1` |
+| Greater or less than | `gt.`, `lt.`, `gte.`, `lte.` | `--param amount=gte.100` |
+| Date before or after | `bf.` or `af.` | `--param created=af.2026-01-01` |
 
 ### Custom Event and Session Property Filters
 
@@ -64,52 +64,52 @@ Analytics endpoints accept indexed universal property filters via `--param`:
 
 ## Additional Website Analytics Endpoints (`raw`)
 
-Prefer the dedicated CLI commands (`breakdown`, `retention`, `journeys`, `attribution`, `goals`, `funnels`, `performance`, `errors`, `revenue`, `event-data`, `session-data`, `links`, `pixels`, `teams`, `boards`) whenever available; they validate enums and serialize JSON query arguments automatically. Use `raw` for the remaining routes below:
+Prefer the dedicated CLI commands (`breakdown`, `retention`, `journeys`, `attribution`, `goals`, `funnels`, `performance`, `errors`, `revenue`, `event-data`, `session-data`, `links`, `pixels`, `teams`, `boards`) when available. Those commands validate enums and serialize JSON query arguments automatically. Use `raw` for the remaining routes below:
 
-| Endpoint | Purpose | Required / Key Query Params |
+| Endpoint | Purpose | Query Params |
 | --- | --- | --- |
-| `GET /api/websites/{websiteId}/values` | Distinct values for a filter dimension | `type` (one of the 20 breakdown dimensions or `segment`/`cohort`), date range, optional `search` |
-| `GET /api/websites/{websiteId}/utm/metrics` | Pageviews grouped by one UTM parameter | `startAt`, `endAt`, `type` (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`) |
-| `GET /api/websites/{websiteId}/heatmaps` | Click and scroll heatmap coordinate data | `startAt`, `endAt`, optional `urlPath`, `mode` (`click` or `scroll`) |
+| `GET /api/websites/{websiteId}/values` | Distinct values for a filter dimension | `type` (one of the 20 breakdown dimensions), required date range, optional `search` |
+| `GET /api/websites/{websiteId}/utm/metrics` | Pageviews grouped by one UTM parameter | `startAt`, `endAt`, `type` (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`), optional `timezone`, filters |
+| `GET /api/websites/{websiteId}/heatmaps` | Click and scroll heatmap coordinate data | `startAt`, `endAt`, optional `urlPath`, `mode` (`click` or `scroll`), `timezone`, filters |
 | `GET /api/websites/{websiteId}/annotations` | Timeline annotations for a website | optional date range, `search`, `page`, `pageSize` |
 | `GET /api/websites/{websiteId}/annotations/{annotationId}` | Single timeline annotation detail | none |
 | `GET /api/websites/{websiteId}/segments` | Saved segments or cohorts | `type` (`segment` or `cohort`), optional `search` |
 | `GET /api/websites/{websiteId}/segments/{segmentId}` | Single saved segment or cohort definition | none |
 | `GET /api/websites/{websiteId}/errors/{issueId}/events/{eventId}` | Single client error event payload and stack | none |
 
-Note when calling `/breakdown` or `/funnels/stats` directly via `raw` instead of `umami breakdown` / `umami funnels`: Umami parses `fields` and `steps` with `JSON.parse()`, so pass valid JSON strings such as `--param 'fields=["country","device"]'` and `--param 'steps=[{"type":"path","value":"/"},{"type":"event","value":"signup"}]'`.
+When calling `/breakdown` or `/funnels/stats` directly via `raw` instead of `umami breakdown` or `umami funnels`, pass JSON strings for `fields` and `steps` because Umami parses them with `JSON.parse()`. For example, pass `--param 'fields=["country","device"]'` and `--param 'steps=[{"type":"path","value":"/"},{"type":"event","value":"signup"}]'`.
 
 ## Event Data Pivot and Session Data Series (`raw`)
 
 | Endpoint | Purpose | Key Query Params |
 | --- | --- | --- |
 | `GET /api/websites/{websiteId}/event-data-pivot` | Pivot table of custom event properties | `startAt`, `endAt`, `eventName`, optional `timezone`, `unit`, `page`, `pageSize`, `pf_*` |
-| `GET /api/websites/{websiteId}/event-data-pivot/property-series` | Event property breakdown over time | `startAt`, `endAt`, `eventName`, `propertyName`, optional `unit`, `timezone` |
-| `GET /api/websites/{websiteId}/event-data-pivot/numeric-stats` | Min/max/avg/sum for a numeric event property | `startAt`, `endAt`, `eventName`, `propertyName` |
-| `GET /api/websites/{websiteId}/event-data-pivot/numeric-series` | Time series for a numeric event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `unit`, `timezone` |
-| `GET /api/websites/{websiteId}/event-data-pivot/date-series` | Date distribution for a date event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `unit`, `timezone` |
-| `GET /api/websites/{websiteId}/event-data-pivot/array-series` | Element counts for an array event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `unit`, `timezone` |
+| `GET /api/websites/{websiteId}/event-data-pivot/property-series` | Event property breakdown over time | `startAt`, `endAt`, `eventName`, `propertyName`, optional `unit`, `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/event-data-pivot/numeric-stats` | Total, average, median, min, and max for a numeric event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `pf_*` |
+| `GET /api/websites/{websiteId}/event-data-pivot/numeric-series` | Time series for a numeric event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `metric` (`sum` default, `avg`, `count`), `unit`, `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/event-data-pivot/date-series` | Date distribution for a date event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/event-data-pivot/array-series` | Element counts for an array event property | `startAt`, `endAt`, `eventName`, `propertyName`, optional `unit`, `timezone`, `pf_*` |
 | `GET /api/websites/{websiteId}/session-data-pivot` | Pivot table of custom session properties | `startAt`, `endAt`, `propertyName`, optional `timezone`, `unit`, `page`, `pageSize`, `pf_*` |
-| `GET /api/websites/{websiteId}/session-data/property-series` | Session property breakdown over time | `startAt`, `endAt`, `propertyName`, optional `unit`, `timezone` |
-| `GET /api/websites/{websiteId}/session-data/numeric-stats` | Summary stats for a numeric session property | `startAt`, `endAt`, `propertyName` |
-| `GET /api/websites/{websiteId}/session-data/numeric-series` | Time series for a numeric session property | `startAt`, `endAt`, `propertyName`, optional `unit`, `timezone` |
-| `GET /api/websites/{websiteId}/session-data/date-series` | Distribution for a date session property | `startAt`, `endAt`, `propertyName`, optional `unit`, `timezone` |
-| `GET /api/websites/{websiteId}/session-data/array-series` | Element counts for an array session property | `startAt`, `endAt`, `propertyName`, optional `unit`, `timezone` |
+| `GET /api/websites/{websiteId}/session-data/property-series` | Session property breakdown over time | `startAt`, `endAt`, `propertyName`, optional `unit`, `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/session-data/numeric-stats` | Total, average, median, min, and max for a numeric session property | `startAt`, `endAt`, `propertyName`, optional `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/session-data/numeric-series` | Time series for a numeric session property | `startAt`, `endAt`, `propertyName`, optional `metric` (`sum` default, `avg`, `count`), `unit`, `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/session-data/date-series` | Distribution for a date session property | `startAt`, `endAt`, `propertyName`, optional `timezone`, `pf_*` |
+| `GET /api/websites/{websiteId}/session-data/array-series` | Element counts for an array session property | `startAt`, `endAt`, `propertyName`, optional `unit`, `timezone`, `pf_*` |
 
 ## Replays, Exports, Shares, and Workspace Charts (`raw`)
 
 | Endpoint | Purpose | Key Query Params |
 | --- | --- | --- |
 | `GET /api/websites/{websiteId}/recorder` | Website session replay and heatmap sampling config | none |
-| `GET /api/websites/{websiteId}/replays` | Recorded session replays list | date range, optional `minDuration`, `page`, `pageSize`, `search`, filters |
+| `GET /api/websites/{websiteId}/replays` | Recorded session replays list | required date range, optional `minDuration`, `page`, `pageSize`, `search`, filters |
 | `GET /api/websites/{websiteId}/replays/saved` | Saved session replays | optional `page`, `pageSize`, `search` |
 | `GET /api/websites/{websiteId}/replays/{replayId}` | Replay event stream metadata and chunks | optional `until`, `chunkIndex`, `eventIndex` |
-| `GET /api/websites/{websiteId}/sessions/{sessionId}/replays` | Replays associated with one visitor session | none |
-| `GET /api/websites/{websiteId}/export` | Base64-encoded ZIP of CSV metric exports (`{ "zip": "..." }`) | date range |
-| `GET /api/websites/{websiteId}/shares` | Public share links configured for a website | none |
-| `GET /api/links/{linkId}/shares` | Public share links configured for a short link | none |
-| `GET /api/pixels/{pixelId}/shares` | Public share links configured for a pixel | none |
-| `GET /api/boards/{boardId}/shares` | Public share links configured for a board | none |
+| `GET /api/websites/{websiteId}/sessions/{sessionId}/replays` | Replays associated with one visitor session | required date range, optional `page`, `pageSize`, `search` |
+| `GET /api/websites/{websiteId}/export` | Base64-encoded ZIP of CSV metric exports (`{ "zip": "..." }`) | required date range, optional `page`, `pageSize`, `maxResults` |
+| `GET /api/websites/{websiteId}/shares` | Public share links configured for a website | optional `page`, `pageSize` |
+| `GET /api/links/{linkId}/shares` | Public share links configured for a short link | optional `page`, `pageSize` |
+| `GET /api/pixels/{pixelId}/shares` | Public share links configured for a pixel | optional `page`, `pageSize` |
+| `GET /api/boards/{boardId}/shares` | Public share links configured for a board | optional `page`, `pageSize` |
 | `GET /api/share/{slug}` | Resolve public share metadata (`token` is redacted) | none |
 | `GET /api/websites/charts` | Batch sparkline series for up to 20 websites | `ids` (comma-separated UUIDs), optional `startAt`, `endAt`, `period`, `timezone` |
 | `GET /api/links/charts` | Batch sparkline series for up to 20 tracked links | `ids` (comma-separated UUIDs), optional `startAt`, `endAt`, `timezone` |
@@ -127,5 +127,6 @@ node <skill-dir>/bin/umami.mjs raw /api/websites/{websiteId}/annotations --site 
 node <skill-dir>/bin/umami.mjs raw /api/websites/{websiteId}/segments --site example.com --param type=segment
 node <skill-dir>/bin/umami.mjs raw /api/websites/{websiteId}/heatmaps --site example.com --period 7d --param urlPath=/pricing --param mode=click
 node <skill-dir>/bin/umami.mjs raw /api/websites/{websiteId}/replays --site example.com --period 7d --param minDuration=5000
+node <skill-dir>/bin/umami.mjs raw /api/websites/{websiteId}/sessions/<SESSION_ID>/replays --site example.com --period 30d
 node <skill-dir>/bin/umami.mjs raw /api/websites/{websiteId}/event-data-pivot/numeric-stats --site example.com --period 30d --param eventName=purchase --param propertyName=cartValue
 ```

@@ -83,12 +83,39 @@ function getSystemTimezone(): string {
   return "UTC";
 }
 
+function normalizeHostname(hostname: string): string {
+  return hostname.replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | null {
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) {
+    return null;
+  }
+  const octets: [number, number, number, number] = [
+    Number(ipv4[1]),
+    Number(ipv4[2]),
+    Number(ipv4[3]),
+    Number(ipv4[4]),
+  ];
+  return octets.some((octet) => octet > 255) ? null : octets;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = normalizeHostname(hostname);
+  if (host === "localhost" || host === "::1") {
+    return true;
+  }
+  const octets = parseIpv4Octets(host);
+  return octets !== null && octets[0] === 127;
+}
+
 function isLocalOrPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (isLoopbackHost(hostname)) {
+    return true;
+  }
+  const host = normalizeHostname(hostname);
   if (
-    host === "localhost" ||
-    host === "127.0.0.1" ||
-    host === "::1" ||
     host.endsWith(".localhost") ||
     host.endsWith(".local") ||
     host.endsWith(".lan") ||
@@ -101,16 +128,10 @@ function isLocalOrPrivateHost(hostname: string): boolean {
   if (!host.includes(".") && !host.includes(":")) {
     return true;
   }
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    const c = Number(ipv4[3]);
-    const d = Number(ipv4[4]);
-    if ([a, b, c, d].some((octet) => octet > 255)) {
-      return false;
-    }
-    if (a === 10 || a === 127) {
+  const octets = parseIpv4Octets(host);
+  if (octets) {
+    const [a, b] = octets;
+    if (a === 10) {
       return true;
     }
     if (a === 172 && b >= 16 && b <= 31) {
@@ -127,6 +148,27 @@ function isLocalOrPrivateHost(hostname: string): boolean {
   return false;
 }
 
+const UMAMI_CLOUD_API_HOST = "api.umami.is";
+const UMAMI_CLOUD_APP_HOST = "cloud.umami.is";
+const UMAMI_CLOUD_V1_PATHS = new Set(["/v1", "/v1/us", "/v1/eu"]);
+
+export function isUmamiCloudUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === UMAMI_CLOUD_API_HOST || host === UMAMI_CLOUD_APP_HOST) {
+      return true;
+    }
+    if (!isLoopbackHost(parsed.hostname)) {
+      return false;
+    }
+    const cleanPath = parsed.pathname.replace(/\/+$/, "").toLowerCase();
+    return UMAMI_CLOUD_V1_PATHS.has(cleanPath);
+  } catch {
+    return false;
+  }
+}
+
 export function validateBaseUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
   if (!trimmed) {
@@ -137,7 +179,7 @@ export function validateBaseUrl(rawUrl: string): string {
     parsed = new URL(trimmed);
   } catch {
     throw new CliError(
-      `Invalid Umami URL '${trimmed}'. Expected an http:// or https:// base URL (for example https://analytics.example.com).`,
+      `Invalid Umami URL '${trimmed}'. Expected an http:// or https:// base URL (for example https://analytics.example.com or https://api.umami.is/v1).`,
       { code: "INVALID_URL" },
     );
   }
@@ -156,17 +198,44 @@ export function validateBaseUrl(rawUrl: string): string {
       code: "INVALID_URL",
     });
   }
-  const cleanPath = parsed.pathname.replace(/\/+$/, "");
-  if (cleanPath === "/api" || cleanPath.endsWith("/api")) {
-    throw new CliError(
-      "UMAMI_URL should be the instance root URL without a trailing '/api' path (for example https://analytics.example.com).",
-      { code: "INVALID_URL" },
-    );
-  }
   if (parsed.protocol === "http:" && !isLocalOrPrivateHost(parsed.hostname)) {
     throw new CliError(
       `Refusing cleartext http:// for public host '${parsed.hostname}'. Use https:// so the API key is not transmitted unencrypted.`,
       { code: "INSECURE_URL" },
+    );
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  const lowerPath = cleanPath.toLowerCase();
+
+  if (host === UMAMI_CLOUD_APP_HOST) {
+    if (cleanPath === "") {
+      return `https://${UMAMI_CLOUD_API_HOST}/v1`;
+    }
+    throw new CliError(
+      "For Umami Cloud, use https://api.umami.is/v1 (or regional https://api.umami.is/v1/us or https://api.umami.is/v1/eu).",
+      { code: "INVALID_URL" },
+    );
+  }
+
+  if (host === UMAMI_CLOUD_API_HOST) {
+    if (cleanPath === "") {
+      return `https://${UMAMI_CLOUD_API_HOST}/v1`;
+    }
+    if (UMAMI_CLOUD_V1_PATHS.has(lowerPath)) {
+      return `https://${UMAMI_CLOUD_API_HOST}${lowerPath}`;
+    }
+    throw new CliError(
+      "Umami Cloud UMAMI_URL must be https://api.umami.is/v1 (or regional https://api.umami.is/v1/us or https://api.umami.is/v1/eu).",
+      { code: "INVALID_URL" },
+    );
+  }
+
+  if (cleanPath === "/api" || cleanPath.endsWith("/api")) {
+    throw new CliError(
+      "UMAMI_URL should be the instance root URL without a trailing '/api' path (for example https://analytics.example.com).",
+      { code: "INVALID_URL" },
     );
   }
   return trimmed;
@@ -358,7 +427,7 @@ export function requireCredentials(config: ResolvedConfig): {
       );
     }
     throw new CliError(
-      `Missing Umami configuration: ${missing.join(", ")}. Ask the user for their self-hosted Umami URL and API key, then save them to ${config.configRoot} or set UMAMI_URL and UMAMI_KEY in the environment.`,
+      `Missing Umami configuration: ${missing.join(", ")}. Ask the user for their Umami URL (self-hosted instance URL or https://api.umami.is/v1 for Umami Cloud) and API key, then save them to ${config.configRoot} or set UMAMI_URL and UMAMI_KEY in the environment.`,
       {
         code: "CONFIG_MISSING",
         exitCode: EXIT_CONFIG,
@@ -488,12 +557,11 @@ export function redactSecret(text: string, secret?: string): string {
   return out;
 }
 
+const SENSITIVE_FIELD_KEYS = new Set(["token", "authKey", "accessCode"]);
+
 export function sanitizeOutputValue(value: unknown, secret?: string): unknown {
-  if (!secret) {
-    return value;
-  }
   if (typeof value === "string") {
-    return value.includes(secret) ? value.split(secret).join("[REDACTED]") : value;
+    return secret && value.includes(secret) ? value.split(secret).join("[REDACTED]") : value;
   }
   if (Array.isArray(value)) {
     return value.map((item) => sanitizeOutputValue(item, secret));
@@ -501,7 +569,7 @@ export function sanitizeOutputValue(value: unknown, secret?: string): unknown {
   if (typeof value === "object" && value !== null) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      if (k === "token" && typeof v === "string" && v === secret) {
+      if (SENSITIVE_FIELD_KEYS.has(k) && typeof v === "string" && v.length > 0) {
         out[k] = "[REDACTED]";
       } else {
         out[k] = sanitizeOutputValue(v, secret);

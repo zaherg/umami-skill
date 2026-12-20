@@ -2,6 +2,34 @@ import { CliError, validateTimezoneName } from "./config.ts";
 
 export const DEFAULT_PERIOD = "7d";
 
+// Exact 14 native `period` values accepted by Umami v3.5+ `DATE_PERIODS`
+export const UMAMI_NATIVE_PERIODS = [
+  "today",
+  "24h",
+  "7d",
+  "30d",
+  "0day",
+  "24hour",
+  "0week",
+  "7day",
+  "0month",
+  "30day",
+  "90day",
+  "0year",
+  "6month",
+  "12month",
+] as const;
+
+// Additional CLI-resolved convenience periods (compiled locally to startAt/endAt ms)
+export const CLI_ALIAS_PERIODS = [
+  "yesterday",
+  "90d",
+  "6m",
+  "12m",
+  "1y",
+  "all",
+] as const;
+
 export const PERIODS = [
   "today",
   "yesterday",
@@ -12,6 +40,7 @@ export const PERIODS = [
   "6m",
   "12m",
   "1y",
+  "all",
   "0day",
   "24hour",
   "0week",
@@ -354,6 +383,12 @@ export function resolvePeriodRange(
         startAt: zonedTimeToUtcMs(z.year, 1, 1, 0, 0, 0, 0, timeZone),
         endAt: zonedTimeToUtcMs(z.year, 12, 31, 23, 59, 59, 999, timeZone),
       };
+    case "all":
+      // Matches Umami's DEFAULT_RESET_DATE ('2000-01-01') when no site daterange is queried.
+      return {
+        startAt: Date.UTC(2000, 0, 1, 0, 0, 0, 0),
+        endAt: nowMs,
+      };
     default:
       throw new CliError(
         `Unsupported period '${period}'. Supported values: ${PERIODS.join(", ")}.`,
@@ -414,11 +449,54 @@ export function resolveDateRange(
   };
 }
 
-export function resolveTimeUnit(
+function utcCalendarMonthDiff(startAt: number, endAt: number): number {
+  const start = new Date(startAt);
+  const end = new Date(endAt);
+  return (
+    (end.getUTCFullYear() - start.getUTCFullYear()) * 12 +
+    (end.getUTCMonth() - start.getUTCMonth())
+  );
+}
+
+// Mirrors Umami `getAllowedUnits` + `getMinimumUnit` (src/lib/date.ts):
+// - minute is only allowed up to 60 minutes
+// - hour is only allowed up to 30 days
+// - day is only allowed up to 7 calendar months
+// - month and year have no upper range ceiling
+function resolvePromotedUnit(startAt: number, endAt: number, requested: TimeUnit): TimeUnit {
+  const diffMs = Math.max(0, endAt - startAt);
+  const diffMinutes = Math.trunc(diffMs / 60_000);
+  const diffDays = Math.trunc(diffMs / 86_400_000);
+  const calMonths = utcCalendarMonthDiff(startAt, endAt);
+
+  let minAllowedRank = 0; // 0=minute, 1=hour, 2=day, 3=month, 4=year
+  if (diffMinutes > 60) {
+    minAllowedRank = 1;
+  }
+  if (diffDays > 30) {
+    minAllowedRank = 2;
+  }
+  if (calMonths > 7) {
+    minAllowedRank = 3;
+  }
+
+  const reqRank = UNITS.indexOf(requested);
+  if (reqRank >= minAllowedRank) {
+    return requested;
+  }
+  // When a requested unit is finer than allowed, Umami's getRequestDateRange falls back
+  // to getMinimumUnit(startDate, endDate, false), which picks 'year' above 24 months.
+  if (minAllowedRank === 3 && calMonths > 24) {
+    return "year";
+  }
+  return UNITS[minAllowedRank]!;
+}
+
+export function resolveTimeUnitInfo(
   startAt: number,
   endAt: number,
   explicitUnit?: string,
-): TimeUnit {
+): { unit: TimeUnit; requestedUnit?: TimeUnit } {
   if (explicitUnit !== undefined) {
     if (!UNIT_SET.has(explicitUnit)) {
       throw new CliError(
@@ -426,24 +504,36 @@ export function resolveTimeUnit(
         { code: "INVALID_UNIT" },
       );
     }
-    return explicitUnit as TimeUnit;
+    const requested = explicitUnit as TimeUnit;
+    const unit = resolvePromotedUnit(startAt, endAt, requested);
+    return unit !== requested ? { unit, requestedUnit: requested } : { unit };
   }
 
   const diffMs = Math.max(0, endAt - startAt);
-  const hourMs = 3_600_000;
-  const dayMs = 86_400_000;
+  const diffMinutes = Math.trunc(diffMs / 60_000);
+  const diffHours = Math.trunc(diffMs / 3_600_000);
+  const diffDays = Math.trunc(diffMs / 86_400_000);
+  const calMonths = utcCalendarMonthDiff(startAt, endAt);
 
-  if (diffMs <= 2 * hourMs) {
-    return "minute";
+  if (diffMinutes <= 60) {
+    return { unit: "minute" };
   }
-  if (diffMs <= 48 * hourMs) {
-    return "hour";
+  if (diffHours <= 48) {
+    return { unit: "hour" };
   }
-  if (diffMs <= 180 * dayMs) {
-    return "day";
+  if (calMonths <= 5 || (calMonths <= 7 && diffDays <= 180)) {
+    return { unit: "day" };
   }
-  if (diffMs <= 730 * dayMs) {
-    return "month";
+  if (calMonths <= 24) {
+    return { unit: "month" };
   }
-  return "year";
+  return { unit: "year" };
+}
+
+export function resolveTimeUnit(
+  startAt: number,
+  endAt: number,
+  explicitUnit?: string,
+): TimeUnit {
+  return resolveTimeUnitInfo(startAt, endAt, explicitUnit).unit;
 }

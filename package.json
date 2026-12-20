@@ -1,7 +1,7 @@
 {
   "name": "@zaherg/umami-skill",
-  "version": "0.1.0",
-  "description": "Read-only CLI and AI agent skill for self-hosted Umami v3 analytics.",
+  "version": "0.2.0",
+  "description": "Read-only CLI and AI agent skill for Umami v3 analytics (self-hosted and Umami Cloud).",
   "type": "module",
   "packageManager": "bun@1.4.5",
   "engines": {

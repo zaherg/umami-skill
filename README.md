@@ -2,7 +2,7 @@
 
 Read-only AI agent skill and zero-dependency `umami` CLI for both self-hosted [Umami](https://github.com/umami-software/umami) v3 instances (`/api/*`) and [Umami Cloud](https://umami.is) (`https://api.umami.is/v1`, including `/v1/us` and `/v1/eu`).
 
-The installable skill folder (`skills/umami`) ships only `SKILL.md`, `references/api.md`, and a single minified bundle (`bin/umami.mjs`, ~122 KB).
+The installable skill folder (`skills/umami`) ships only `SKILL.md`, `references/api.md`, and a single minified bundle (`bin/umami.mjs`, ~124 KB).
 It has zero npm dependencies, requires no binary download or macOS notarization, and runs on Node.js 20+ or Bun across macOS, Linux, and Windows.
 
 ## Install
@@ -39,7 +39,7 @@ The CLI resolves credentials in this order (highest precedence first):
 
 1. Environment variables:
    - `UMAMI_URL`: Base URL of your self-hosted Umami instance (for example `https://analytics.example.com`) or Umami Cloud (`https://api.umami.is/v1`, `https://api.umami.is/v1/us`, or `https://api.umami.is/v1/eu`).
-   - `UMAMI_KEY`: Umami API key (created in Umami under Settings -> API keys; `umami_...` on self-hosted or `api_...` on Umami Cloud).
+   - `UMAMI_KEY`: Umami API key (created in Umami under **Settings** > **API keys**, `umami_...` on self-hosted or `api_...` on Umami Cloud).
    - `UMAMI_TIMEZONE`: Optional default IANA timezone (defaults to the local system timezone).
 2. JSON config file at `$HOME/.config/umami/config.json` (mode `0600`).
 
@@ -62,9 +62,9 @@ node skills/umami/bin/umami.mjs config status
 node skills/umami/bin/umami.mjs config test
 ```
 
-## CLI Usage
+## CLI usage
 
-Output is compact single-line JSON by default; pass `--pretty` for indented JSON.
+Output is compact single-line JSON by default. Pass `--pretty` for indented JSON.
 Run `node skills/umami/bin/umami.mjs --help` or `node skills/umami/bin/umami.mjs <command> --help` for full flags, filters, date range formats, and JSON output schemas.
 
 ```bash

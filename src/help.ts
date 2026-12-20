@@ -112,7 +112,7 @@ FIRST-TIME SETUP & AUTHENTICATION
 
 COMMANDS
   config        Inspect, save, interactively configure, test, or clear credentials
-  heartbeat     Check instance availability via GET /api/heartbeat (no key needed)
+  heartbeat     Check availability via GET /api/heartbeat (key required on Umami Cloud)
   websites      List accessible websites (auto-paginated) or inspect one site
   links         List tracked short links (personal + team) or inspect one link
   pixels        List tracking pixels (personal + team) or inspect one pixel
@@ -148,10 +148,10 @@ GLOBAL OPTIONS
   --timeout <MS>      HTTP request timeout in milliseconds (default: 30000)
 
 SITE & ENTITY RESOLUTION (--site)
-  Analytics commands that take --site resolve websites AND tracked links/pixels:
+  Analytics commands that take --site resolve websites, tracked links, and pixels:
     - Website, link, or pixel UUID  (direct lookup; fastest)
     - Website domain                (case-insensitive, ignores leading http(s):// and www.)
-    - Exact website, link, or pixel name or link/pixel slug (case-insensitive)
+    - Exact website, link, or pixel name or link or pixel slug (case-insensitive)
   Run "umami websites", "umami links", or "umami pixels" to see available targets.
 
 DATE RANGES, PERIODS & TIME UNITS
@@ -231,17 +231,17 @@ export const COMMAND_HELP: Record<string, string> = {
   umami config <subcommand> [options]
 
 DESCRIPTION
-  Manage self-hosted Umami credentials stored in $HOME/.config/umami/config.json
-  (mode 0600) or inspect effective configuration resolved from environment variables
-  (UMAMI_URL, UMAMI_KEY) and disk.
+  Manage self-hosted Umami v3 or Umami Cloud credentials stored in
+  $HOME/.config/umami/config.json (mode 0600) or inspect effective configuration
+  resolved from environment variables (UMAMI_URL, UMAMI_KEY) and disk.
 
 SUBCOMMANDS
   status   Show whether URL and key are configured, their sources (env|file|missing),
            config file path, and any fileError. Never outputs the raw API key.
-  init     Interactively prompt in a TTY for instance URL, API key (masked), and
+  init     Interactively prompt in a TTY for Umami URL, API key (masked), and
            optional timezone; verifies connectivity before saving.
   set      Save URL, API key, and/or timezone non-interactively to config.json.
-           Verifies connectivity against the instance unless --skip-verify is passed.
+           Verifies connectivity against the server unless --skip-verify is passed.
   test     Check server heartbeat (GET /api/heartbeat) and API key auth
            (GET /api/websites?pageSize=1), reporting latency and site count.
   clear    Remove $HOME/.config/umami/config.json.
@@ -285,7 +285,7 @@ OUTPUT SCHEMA
 
 DESCRIPTION
   Interactive terminal setup wizard. Prompts for:
-    1. Umami instance URL (e.g. https://analytics.example.com)
+    1. Umami URL (self-hosted root URL or https://api.umami.is/v1 for Umami Cloud)
     2. Umami API key (masked input; created under Settings -> API keys)
     3. Optional default IANA timezone
 
@@ -309,7 +309,8 @@ DESCRIPTION
   is specified.
 
 OPTIONS
-  --url <URL>       Base URL of the Umami instance (without trailing /api)
+  --url <URL>       Self-hosted root URL (without trailing /api) or Umami Cloud URL
+                    (https://api.umami.is/v1, /v1/us, or /v1/eu)
   --key-stdin       Read UMAMI_KEY from stdin (RECOMMENDED; times out after 5s if stdin stays open)
   --key <KEY>       Pass UMAMI_KEY directly as an argument (avoid on shared systems)
   --timezone <TZ>   Save a default IANA timezone (e.g. UTC, Europe/Istanbul)
@@ -350,8 +351,10 @@ DESCRIPTION
   umami heartbeat [--url <URL>] [--timeout <MS>] [--pretty]
 
 DESCRIPTION
-  Ping the Umami availability endpoint (GET /api/heartbeat) to confirm the instance is
-  reachable and responding. Does not require an API key.
+  Ping the Umami availability endpoint (GET /api/heartbeat) to confirm the server is
+  reachable and responding. Self-hosted Umami does not require an API key. Umami Cloud
+  requires UMAMI_KEY on all /v1/* requests; the CLI sends the configured key automatically
+  only when pinging the configured UMAMI_URL.
 
 OPTIONS
   --url <URL>       Override UMAMI_URL for this check
@@ -413,7 +416,7 @@ DESCRIPTION
   visitor totals are sums of per-site visitors (not de-duplicated across domains).
 
 OPTIONS
-  --site <SITE>        Limit summary to one website (UUID, exact domain, or exact name)
+  --site <SITE>        Limit summary to one website, link, or pixel (UUID, domain, slug, or exact name)
   --active-only        Skip stats calls and only return current active visitors per site
   --period <PERIOD>    Relative period (${PERIODS.join(", ")}; default: 7d)
   --start <VAL>        Range start (YYYY-MM-DD, ISO 8601, 10/13-digit Unix). Requires --end.
@@ -441,7 +444,7 @@ DESCRIPTION
   and add derived bounceRate (%) and avgVisitDurationSeconds.
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --period <PERIOD>    Relative period (default: 7d)
   --start <VAL>        Explicit range start (must pair with --end)
   --end <VAL>          Explicit range end (must pair with --start)
@@ -482,7 +485,7 @@ DESCRIPTION
   via GET /api/websites/:websiteId/active.
 
 OPTIONS
-  --site <SITE>     REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>     REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --timeout <MS>    HTTP timeout in milliseconds (default: 30000)
   --pretty          Pretty-print JSON output
 
@@ -502,7 +505,7 @@ DESCRIPTION
   Umami always returns realtime series and event timestamps in UTC.
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --timezone <TZ>      Accepted for compatibility (validated, though Umami returns UTC)
   --param KEY=VALUE    Repeatable Umami filter
   --timeout <MS>       HTTP timeout in milliseconds (default: 30000)
@@ -523,7 +526,7 @@ DESCRIPTION
   hour > 30d, day > 7 calendar months), it is promoted and "requestedUnit" is included in output.
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --unit <UNIT>        Bucket size: ${UNITS.join(", ")} (auto-selected if omitted)
   --period <PERIOD>    Relative period (default: 7d)
   --start <VAL>        Explicit range start (must pair with --end)
@@ -558,7 +561,7 @@ VALID --type VALUES (26 Umami v3 dimensions)
   visitor/channel dimensions count unique visitors in "y". Pass --expanded for both.
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --type <TYPE>        REQUIRED. Dimension from the list above
   --expanded           Call /metrics/expanded for full per-row metrics (pageviews, visitors,
                        visits, bounces, totaltime, bounceRate, avgVisitDurationSeconds)
@@ -592,7 +595,7 @@ DESCRIPTION
     --stats:   Aggregate custom event totals (GET /api/websites/:websiteId/events/stats)
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --series             Fetch time series of custom events (cannot combine with --stats)
   --stats              Fetch aggregate custom event statistics (cannot combine with --series)
   --unit <UNIT>        Time bucket for --series: ${UNITS.join(", ")} (auto-selected if omitted)
@@ -627,7 +630,7 @@ DESCRIPTION
                             or chronological events (--activity) or custom properties (--properties)
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --stats              Fetch session summary stats
   --weekly             Fetch weekday x hour traffic matrix
   --id <SESSION_ID>    Inspect one visitor session UUID
@@ -742,7 +745,7 @@ DESCRIPTION
   Return daily returning-visitor retention cohorts via GET /api/websites/:websiteId/retention.
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --period <PERIOD>    Relative period (default: 7d; pass 30d or 90d for multi-week cohorts)
   --start <VAL>        Explicit range start (must pair with --end)
   --end <VAL>          Explicit range end (must pair with --start)
@@ -768,7 +771,7 @@ VALID --fields DIMENSIONS
   ${BREAKDOWN_DIMENSIONS.join(", ")}
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --fields <LIST>      REQUIRED. Comma-separated (or repeatable) dimension names
   --period <PERIOD>    Relative period (default: 7d)
   --start <VAL>        Explicit range start (must pair with --end)
@@ -793,7 +796,7 @@ DESCRIPTION
   GET /api/websites/:websiteId/journeys.
 
 OPTIONS
-  --site <SITE>          REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>          REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --steps <N>            Number of steps from 2 to 7 (default: 3)
   --start-step <VAL>     Anchor journeys starting at a URL path or event name
   --end-step <VAL>       Anchor journeys ending at a URL path or event name
@@ -821,7 +824,7 @@ DESCRIPTION
   and UTM parameters via GET /api/websites/:websiteId/attribution.
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --type <TYPE>        REQUIRED. Conversion step type: path or event
   --step <TARGET>      REQUIRED. Target URL path (e.g. /thank-you) or custom event name
   --model <MODEL>      Attribution model: first-click (default) or last-click
@@ -854,7 +857,7 @@ DESCRIPTION
     --type + --value:          Ad-hoc goal conversion stats (GET /api/websites/:websiteId/goals/stats)
 
 OPTIONS
-  --site <SITE>           REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>           REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --id <GOAL_ID>          Saved goal UUID
   --stats                 With --id: conversion stats (default when --id is given)
   --summary               With --id: goal summary totals
@@ -896,7 +899,7 @@ DESCRIPTION
     --step ... (2 to 8 steps): Ad-hoc funnel conversion stats (GET /api/websites/:websiteId/funnels/stats)
 
 OPTIONS
-  --site <SITE>           REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>           REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --id <FUNNEL_ID>        Saved funnel UUID
   --stats                 With --id: step conversion stats (default when --id is given)
   --chart                 With --id: funnel conversion time series
@@ -936,7 +939,7 @@ DESCRIPTION
     --type <TYPE>:   Performance grouped by ${PERFORMANCE_METRIC_TYPES.join(", ")} (GET /api/websites/:websiteId/performance/metrics)
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --chart              Fetch performance time series
   --type <TYPE>        Group metrics by: ${PERFORMANCE_METRIC_TYPES.join(", ")}
   --metric <METRIC>    Specific Web Vital: ${PERFORMANCE_METRICS.join(", ")}
@@ -970,7 +973,7 @@ DESCRIPTION
     --issue <ISSUE_ID>:        Single error issue detail + stats, occurrences (--events), or field values (--values)
 
 OPTIONS
-  --site <SITE>          REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>          REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --stats                Fetch aggregate error statistics
   --values <FIELD>       Return distinct values for: ${ERROR_VALUE_TYPES.join(", ")}
   --issue <ISSUE_ID>     Inspect a specific error issue ID
@@ -1011,7 +1014,7 @@ DESCRIPTION
     --sessions:     Paginated visitor sessions with revenue (GET /api/websites/:websiteId/revenue/sessions)
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --currency <CODE>    REQUIRED. 3-letter ISO currency code (e.g. USD, EUR, GBP, TRY)
   --chart              Fetch revenue time series
   --type <TYPE>        Group revenue by: ${REVENUE_METRIC_TYPES.join(", ")}
@@ -1052,7 +1055,7 @@ DESCRIPTION
     --values --property <KEY>: Value distribution for a property (GET /api/websites/:websiteId/event-data/values)
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --id <EVENT_ID>      Inspect properties of one event UUID
   --stats              Aggregate event property counts
   --properties         List event+property combinations with counts
@@ -1089,7 +1092,7 @@ DESCRIPTION
     --stats --property <KEY>:  Activity stats grouped by a session property (GET /api/websites/:websiteId/session-data/stats)
 
 OPTIONS
-  --site <SITE>        REQUIRED. Website/link/pixel UUID, domain, slug, or exact name
+  --site <SITE>        REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --properties         List session properties with counts (default mode)
   --values             List values and counts (optional --property)
   --stats              Activity stats for a session property (requires --property)
@@ -1116,7 +1119,7 @@ DESCRIPTION
   GET /api/websites/:websiteId/daterange. Useful before running historical queries.
 
 OPTIONS
-  --site <SITE>     REQUIRED. Website UUID, exact domain, or exact name
+  --site <SITE>     REQUIRED. Website, link, or pixel UUID, domain, slug, or exact name
   --timeout <MS>    HTTP timeout in milliseconds (default: 30000)
   --pretty          Pretty-print JSON output
 
@@ -1148,7 +1151,7 @@ DESCRIPTION
 
 OPTIONS
   <PATH>               REQUIRED positional. API path starting with /api/ or /v1/
-  --site <SITE>        Optional website to substitute into {websiteId} in <PATH>
+  --site <SITE>        Optional website, link, or pixel to substitute into {websiteId} in <PATH>
   --period <PERIOD>    Optional relative period (computes startAt, endAt, timezone)
   --start <VAL>        Optional explicit range start (requires --end)
   --end <VAL>          Optional explicit range end (requires --start)

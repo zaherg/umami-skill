@@ -764,8 +764,8 @@ async function handleConfig(args: string[], secretRef: { value?: string }): Prom
     const existing = resolveConfig();
 
     const urlPrompt = existing.url
-      ? `Umami instance URL [${existing.url}]: `
-      : "Umami instance URL (e.g. https://analytics.example.com): ";
+      ? `Umami URL [${existing.url}]: `
+      : "Umami URL (for example https://analytics.example.com or https://api.umami.is/v1): ";
     const rawUrl = (await promptLine(urlPrompt)) || existing.url || "";
     const url = validateBaseUrl(rawUrl);
 
